@@ -87,9 +87,14 @@ def aura_context(fwuid: str = "x") -> dict:
 class Fetcher:
     """Thin wrapper over Transport that knows the Aura/LWR shapes."""
 
-    def __init__(self, out: Path, scheme: str = "https", **transport_kw):
+    def __init__(self, out: Path, scheme: str = "https", *,
+                 token: str = "null", sid: str = "", **transport_kw):
         self.out = out
-        self.t = Transport(out=out, **transport_kw)
+        self.token = token or "null"
+        cookie = ""
+        if sid:
+            cookie = sid if sid.startswith("sid=") else f"sid={sid}"
+        self.t = Transport(out=out, cookie=cookie or None, **transport_kw)
         self.scheme = scheme
         self.host = ""
         self.fwuid = "x"
@@ -135,7 +140,7 @@ class Fetcher:
         return self.post_form(url, {
             "message": json.dumps(message),
             "aura.context": json.dumps(aura_context(fwuid)),
-            "aura.token": "null",
+            "aura.token": self.token,
         })
 
     def aura(self, prefix: str, descriptor: str, params: dict,

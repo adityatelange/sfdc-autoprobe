@@ -1,6 +1,7 @@
 # sfdc-autoprobe
 
-Standalone, unauthenticated Salesforce Experience Cloud surface mapper.
+Standalone Salesforce Experience Cloud surface mapper. Unauthenticated by
+default; optional read-only `--sid` / `--token` reuses an existing session.
 Stdlib only.
 
 ## Scan a domain - the command
@@ -22,6 +23,8 @@ uv run sfdc-autoprobe \
 - `--fast` makes it cheaper (no oracle, 3 describes, 20 objects). Drop it for a
   full pass; the command above is the full one.
 - `--proxy http://127.0.0.1:8080` if you want Burp in the path.
+- `--sid "$SID" --token "$AURA_TOKEN"` to reuse an existing authenticated
+  session (read-only; no login flow).
 - Drop `--insecure` when the TLS chain validates.
 
 Install once instead of `uv run` each time:
@@ -40,12 +43,15 @@ sfdc-autoprobe --seed https://host/ --authorized --discover --insecure
 3. count matrix - one verdict per object, never an empty cell
    (`n` / `0` / `not_in_schema` / `no_access`)
 4. describe fields for rows>0 or PII-suggestive names
-5. file layer: `ContentDocument` **and** `ContentVersion`, inventory of 5,
-   `VersionData` of the smallest, magic-byte classification
+5. file layer: `ContentDocument` **and** `ContentVersion`, plus
+   `Attachment`/`Document`; inventory of 5, `VersionData` or servlet fallback,
+   magic-byte classification
 6. history rows with `OldvalString` / `NewvalString`
 7. access paths: guest identity, guest debug-mode flag, list views,
-   self-registration, LWR bridge, LWR data, apexrest, `/apex/`, and the
-   Services Data API version/sobjects index
+   self-registration, LWR bridge/data, Apex REST `/services/apexrest/` and
+   `/apex/` (Aura included), classic read-only controllers (`getItems`,
+   `getLookupItems`), `getPageComponent` document path, and the Services Data
+   API version/sobjects index
 8. Apex descriptors: LWR view bundles automatically; Aura via route table,
    pageLoader, captured defs (see below)
 9. class-existence oracle on every discovered class - **never executes a method**
@@ -75,7 +81,8 @@ silent `methods=0`. `--probe-read` on a VF/other prefix records `probe_skipped`.
 | field describe | field metadata | names |
 | file layer | `ContentVersion(first:5)` metadata | id/name/size |
 | record samples | `{object}(first:5)` with **all safe scalar fields** | ≤5 per object |
-| file body | `VersionData` of the **smallest 5** entries, each ≤1 MB | ≤5 bodies |
+| file body | `VersionData` or servlet fallback for the **smallest 5**, each ≤1 MB | ≤5 bodies |
+| `Attachment`/`Document` | metadata + servlet body fallback, ≤5 each | ≤5 bodies each |
 | history | ≤3 objects × 3 rows, `OldvalString`/`NewvalString` | ≤9 rows |
 | access paths | guest user id, list-view names/ids, Data API version/sobject names | ids, names |
 | Data API | version list, sobjects index | version, count, first 10 names |
@@ -143,6 +150,8 @@ A saved `auraCmpDef` bundle works the same way with `--bundles capture.js`.
 | `--max-prefixes`, `--max-objects` | hard caps |
 | `--budget`, `--rate`, `--timeout` | request budget, req/s, socket timeout |
 | `--user-agent UA` | HTTP User-Agent (default `sfdc-autoprobe/1.0`) |
+| `--sid SID` | SID cookie for an authenticated read-only run |
+| `--token TOKEN` | Aura token for an authenticated Aura run |
 | `--fast` | no oracle, 3 describes, 20 objects |
 | `--no-fields`, `--no-files`, `--no-oracle` | skip layers |
 | `--force-files` | query `ContentVersion`/`VersionData` even at count 0 |
@@ -190,6 +199,8 @@ Exit codes: `0` complete, `2` refused (no `--authorized`, scope mismatch,
 - Debug mode is read by default (`DEBUG_MODE_ENABLED` if already on). The
   opt-in `--set-debug-mode on/off` flag calls `RecordUiController.updateRecord`
   for that single field and requires `--scope`; it is never automatic.
+- `--sid` / `--token` are transport credentials only; they are never written
+  to evidence. The tool does not perform a login flow.
 - Every finding comes from recorded data.
 
 The only write is explicit and scoped:
@@ -205,8 +216,8 @@ with exit `2` before sending anything.
 ## Tests
 
 ```bash
-uv run python tests/test_smoke.py      # 33 checks, local mock, no external traffic
-uv run python tests/test_units.py      # 94 checks, no network
+uv run python tests/test_smoke.py      # 40 checks, local mock, no external traffic
+uv run python tests/test_units.py      # 108 checks, no network
 ```
 
 ## Layout
@@ -230,8 +241,8 @@ autoprobe/                 the scanner (this package)
 │   └── state.py           per-site capture registry
 └── tests/
     ├── mock_server.py     local Experience Cloud mock
-    ├── test_smoke.py      33 end-to-end checks, no external traffic
-    └── test_units.py      94 unit checks, no network
+    ├── test_smoke.py      40 end-to-end checks, no external traffic
+    └── test_units.py      108 unit checks, no network
 ├── legacy/                    older one-off scripts, not part of the package
 └── bin/                       shared venv (python, uv tooling)
 ```

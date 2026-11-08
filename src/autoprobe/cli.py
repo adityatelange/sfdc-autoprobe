@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""sfdc-autoprobe - standalone unauth Salesforce surface mapper.
+"""sfdc-autoprobe - standalone Salesforce surface mapper (unauthenticated by default).
 
 Stdlib only.
 
@@ -102,6 +102,11 @@ def main() -> int:
     ap.add_argument("--proxy", default=None)
     ap.add_argument("--user-agent", default="sfdc-autoprobe/1.0",
                     help="HTTP User-Agent (default: sfdc-autoprobe/1.0)")
+    ap.add_argument("--sid", default="",
+                    help="SID cookie value for an authenticated read-only run")
+    ap.add_argument("--token", default="null",
+                    help="Aura token for an authenticated Aura run "
+                         "(default: null)")
     ap.add_argument("--insecure", action="store_true")
     ap.add_argument("--out", default="")
     ap.add_argument("--dry-run", action="store_true")
@@ -171,7 +176,7 @@ def main() -> int:
     f = Fetcher(out, scheme=scheme, proxy=args.proxy, insecure=args.insecure,
                 timeout=args.timeout, rate=args.rate, budget=args.budget,
                 dry_run=args.dry_run, allow_hosts=allow_hosts,
-                user_agent=args.user_agent)
+                user_agent=args.user_agent, sid=args.sid, token=args.token)
 
     seed_prefix = urlparse(args.seed).path.rstrip("/")
     run = Run(seed=args.seed)
@@ -258,7 +263,8 @@ def main() -> int:
                 try:
                     objects = site_map(f, prefix, p, extra_names=types)
                     counts(f, prefix, objects, p, max_objects=args.max_objects)
-                    access_paths(f, prefix, p)
+                    access_paths(f, prefix, p,
+                                 include_records=not args.counts_only)
                     if args.set_debug_mode:
                         set_debug_mode(f, prefix, p,
                                        args.set_debug_mode == "on")

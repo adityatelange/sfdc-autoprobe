@@ -17,10 +17,12 @@ MAP = {
     "Cardamom_Customer__c": "a0I", "Cardamom_Document__c": "a0V",
     "Cardamom_Document__History": "017", "Attachment": "00P",
     "Cardamom_Application__c": "a0k", "Cardamom_Customer__History": "017",
+    "ContentVersion": "068", "Document": "015",
 }
 COUNTS = {"Cardamom_Customer__c": 4, "Cardamom_Document__c": 100,
           "Cardamom_Document_History": 7, "Cardamom_Document__History": 7,
-          "Cardamom_Application__c": 0, "Cardamom_Customer__History": 0}
+          "Cardamom_Application__c": 0, "Cardamom_Customer__History": 0,
+          "ContentVersion": 2, "Document": 1}
 
 
 class H(BaseHTTPRequestHandler):
@@ -28,7 +30,9 @@ class H(BaseHTTPRequestHandler):
         pass
 
     def _send(self, code: int, body: str, ctype="application/json"):
-        b = body.encode()
+        self._send_raw(code, body.encode(), ctype)
+
+    def _send_raw(self, code: int, b: bytes, ctype="application/octet-stream"):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(b)))
@@ -50,6 +54,17 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, json.dumps({"sobjects": [
                 {"name": "Account"}, {"name": "Case"},
                 {"name": "Cardamom_Document__c"}]}))
+        if p.endswith("/services/apexrest/"):
+            return self._send(200, '{"ok":true}', "application/json")
+        if p.endswith("/apex/"):
+            return self._send(200, "<html>apex</html>", "text/html")
+        if ("/sfc/servlet.shepherd/version/download/" in p
+                or "/sfc/servlet.shepherd/document/download/" in p):
+            return self._send_raw(200, b"%PDF-1.4 mock document",
+                                  "application/pdf")
+        if p.startswith("/servlet/servlet.FileDownload"):
+            return self._send_raw(200, b"%PDF-1.4 mock attachment",
+                                  "application/pdf")
         if p == "/sitemap.xml":
             return self._send(200, (
                 '<?xml version="1.0"?><urlset>'
@@ -118,6 +133,11 @@ class H(BaseHTTPRequestHandler):
                                  "method": payload.get("method")}}))
 
         form = parse_qs(raw)
+        if "message" in form:
+            getattr(self.server, "aura_tokens", []).append(
+                form.get("aura.token", ["null"])[0])
+        getattr(self.server, "cookies", []).append(
+            self.headers.get("Cookie", ""))
         msg = form.get("message", ["{}"])[0]
         try:
             action = json.loads(msg)["actions"][0]
@@ -163,6 +183,22 @@ class H(BaseHTTPRequestHandler):
                                   {"apiName": "Id"},
                                   {"apiName": "Name"},
                                   {"apiName": f"{obj}_Field__c"}]}}]}))
+        if (desc.endswith("SelectableListDataProviderController/ACTION$getItems")
+                or desc.endswith(
+                    "ScopedResultsDataProviderController/ACTION$getLookupItems")):
+            getattr(self.server, "classic", []).append(
+                {"descriptor": desc, "params": params})
+            return self._send(200, json.dumps({"actions": [{
+                "id": "1;a", "state": "SUCCESS",
+                "returnValue": {"records": [{"Id": "001000000000001"}]}}]}))
+
+        if desc.endswith(
+                "PubliclyCacheableComponentLoaderController/ACTION$getPageComponent"):
+            return self._send(200, json.dumps({"actions": [{
+                "id": "1;a", "state": "SUCCESS",
+                "returnValue": {"Generic_DocumentDownloadPathUrl":
+                                "/sfc/servlet.shepherd/version/download/{id}"}}]}))
+
         if desc.endswith("RecordUiController/ACTION$updateRecord"):
             getattr(self.server, "writes", []).append({"params": params})
             return self._send(200, json.dumps(
@@ -189,6 +225,33 @@ class H(BaseHTTPRequestHandler):
 
         if desc.endswith("executeGraphQL"):
             q = params.get("query") or (params.get("queryInput") or {}).get("query", "")
+            if "ContentVersion(first:" in q and "VersionData" in q:
+                rv = {"data": {"uiapi": {"query": {"ContentVersion": {"edges": [
+                    {"node": {"Id": "068000000000001",
+                              "VersionData": {"value": None}}}]}}}},
+                    "errors": []}
+                return self._send(200, json.dumps(
+                    {"actions": [{"id": "1;a", "state": "SUCCESS",
+                                  "returnValue": rv}]}))
+            if "ContentVersion(first:" in q and "PathOnClient" in q:
+                rv = {"data": {"uiapi": {"query": {"ContentVersion": {"edges": [
+                    {"node": {"Id": "068000000000001",
+                              "PathOnClient": {"value": "statement.pdf"},
+                              "FileExtension": {"value": "pdf"},
+                              "ContentSize": {"value": 1234}}}]}}}},
+                    "errors": []}
+                return self._send(200, json.dumps(
+                    {"actions": [{"id": "1;a", "state": "SUCCESS",
+                                  "returnValue": rv}]}))
+            if re.search(r"[{ ]Document\(first:", q) and "BodyLength" in q:
+                rv = {"data": {"uiapi": {"query": {"Document": {"edges": [
+                    {"node": {"Id": "015000000000001",
+                              "Name": "legacy.pdf",
+                              "ContentType": "application/pdf",
+                              "BodyLength": 1234}}]}}}}, "errors": []}
+                return self._send(200, json.dumps(
+                    {"actions": [{"id": "1;a", "state": "SUCCESS",
+                                  "returnValue": rv}]}))
             if "EntityDefinition(first:" in q:
                 rv = {"data": {"uiapi": {"query": {"EntityDefinition": {
                     "edges": [
@@ -248,6 +311,9 @@ def make_server(port: int = 0) -> ThreadingHTTPServer:
     srv = ThreadingHTTPServer(("127.0.0.1", port), H)
     srv.probes = []  # type: ignore[attr-defined]
     srv.writes = []  # type: ignore[attr-defined]
+    srv.classic = []  # type: ignore[attr-defined]
+    srv.aura_tokens = []  # type: ignore[attr-defined]
+    srv.cookies = []  # type: ignore[attr-defined]
     srv.debug_mode_value = True  # type: ignore[attr-defined]
     return srv
 

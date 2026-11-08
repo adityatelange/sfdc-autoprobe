@@ -346,6 +346,8 @@ def files(f: Fetcher, prefix: str, out: PrefixInfo,
         info[o] = (v.count if v and v.count is not None
                    else (v.verdict if v else "unqueried"))
     out.files = info
+    if body:
+        _legacy_files(f, prefix, out, sample, bodies, max_store)
 
     cv = info.get("ContentVersion")
     if not isinstance(cv, int) or cv <= 0:
@@ -384,6 +386,90 @@ def files(f: Fetcher, prefix: str, out: PrefixInfo,
         _save_one_body(f, prefix, out, pick, max_store)
 
 
+def _magic(raw: bytes) -> str:
+    if not raw:
+        return "unknown"
+    kind = next((v for k, v in MAGIC.items() if raw.startswith(k)), "unknown")
+    if kind == "unknown" and raw[:64].decode("latin-1").isprintable() \
+            and b"," in raw[:256]:
+        kind = "csv/text"
+    return kind
+
+
+def _url(f: Fetcher, path: str) -> str:
+    return path if path.startswith(("http://", "https://")) else f.url(path)
+
+
+def _download_servlet(f: Fetcher, prefix: str, out: PrefixInfo, cid: str,
+                      max_store: int = 1_000_000,
+                      kind: str = "ContentVersion") -> bytes:
+    """Fetch a file body by ID without GraphQL (servlet fallback)."""
+    if not cid:
+        return b""
+    paths: list[str] = []
+    template = out.access.get("document_download_path")
+    if isinstance(template, str) and template:
+        for placeholder in ("{id}", "<id>", "%s"):
+            if placeholder in template:
+                paths.append(template.replace(placeholder, cid))
+                break
+    if kind in ("Attachment", "Document"):
+        paths.append("/servlet/servlet.FileDownload?file=" + cid)
+    else:
+        paths.append(f"{prefix}/sfc/servlet.shepherd/version/download/{cid}")
+        paths.append(f"{prefix}/sfc/servlet.shepherd/document/download/{cid}")
+    for path in paths:
+        try:
+            r = f.t.get_bytes(_url(f, path), max_bytes=max_store)
+        except (BudgetExceeded, HostNotAllowed):
+            raise
+        except Exception:  # noqa: BLE001
+            continue
+        if r.status in (200, 206) and r.raw:
+            return r.raw
+    return b""
+
+
+def _legacy_files(f: Fetcher, prefix: str, out: PrefixInfo, sample: int,
+                  bodies: int, max_store: int) -> None:
+    """Inventory and optionally download Attachment / Document bodies."""
+    for kind in ("Attachment", "Document"):
+        v = out.objects.get(kind)
+        if not isinstance(getattr(v, "count", None), int) or (v.count or 0) <= 0:
+            continue
+        q = ("query q { uiapi { query { %s(first:%d) { edges { node { Id "
+             "Name ContentType BodyLength } } } } } }"
+             % (kind, max(1, sample)))
+        try:
+            value = f.gql(prefix, q)
+        except (BudgetExceeded, HostNotAllowed):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            out.errors.append(f"files/{kind}: {type(exc).__name__}")
+            continue
+        node = ((((value or {}).get("data") or {}).get("uiapi") or {})
+                .get("query") or {}).get(kind, {})
+        inv = [e.get("node") or {} for e in (node.get("edges") or [])]
+        out.files[f"{kind.lower()}_inventory"] = [
+            {"id": n.get("Id"), "name": n.get("Name"),
+             "type": n.get("ContentType"), "bytes": n.get("BodyLength")}
+            for n in inv]
+        saved = []
+        for n in inv[:max(0, bodies)]:
+            cid = str(n.get("Id") or "")
+            raw = _download_servlet(f, prefix, out, cid, max_store, kind)
+            if not raw:
+                continue
+            name = n.get("Name")
+            saved.append({"id": cid, "name": name, "bytes": len(raw),
+                          "kind": _magic(raw), "source": "servlet"})
+            if name and len(raw) <= max_store:
+                safe = re.sub(r"[^A-Za-z0-9_.-]", "_", str(name))
+                f.t.save_bytes(f"{kind.lower()}-{cid}-{safe}", raw)
+        if saved:
+            out.files[f"{kind.lower()}_bodies"] = saved
+
+
 def _save_one_body(f: Fetcher, prefix: str, out: PrefixInfo,
                    pick: dict, max_store: int = 1_000_000) -> None:
     q2 = ('query q { uiapi { query { ContentVersion(first:1, where: { Id: { eq: "'
@@ -395,19 +481,23 @@ def _save_one_body(f: Fetcher, prefix: str, out: PrefixInfo,
     edge = (node.get("edges") or [{}])[0].get("node", {})
     b64 = ((edge.get("VersionData") or {}).get("value")) or ""
     raw = base64.b64decode(b64) if b64 else b""
-    kind = next((v for k, v in MAGIC.items() if raw.startswith(k)), "unknown")
-    if kind == "unknown" and raw and raw[:64].decode("latin-1").isprintable() \
-            and b"," in raw[:256]:
-        kind = "csv/text"
+    source = "graphql"
+    if not raw:
+        raw = _download_servlet(f, prefix, out, str(pick.get("Id")),
+                                max_store, "ContentVersion")
+        source = "servlet"
+    kind = _magic(raw)
     name = ((pick.get("PathOnClient") or {}).get("value"))
     out.files.setdefault("bodies_saved", []).append(
-        {"id": pick.get("Id"), "name": name, "bytes": len(raw), "kind": kind})
+        {"id": pick.get("Id"), "name": name, "bytes": len(raw), "kind": kind,
+         "source": source})
     if "sampled_id" not in out.files:
         out.files.update({
             "sampled_id": pick.get("Id"),
             "sampled_name": name,
             "sampled_bytes": len(raw),
             "kind": kind,
+            "source": source,
             "stored": len(raw) <= max_store,
             "magic_hex": raw[:8].hex(),
         })
@@ -611,8 +701,98 @@ def data_api(f: Fetcher, prefix: str, out: PrefixInfo) -> None:
             pass
 
 
-def access_paths(f: Fetcher, prefix: str, out: PrefixInfo) -> None:
-    """Guest identity, list views, self-registration."""
+def apex_rest(f: Fetcher, prefix: str, out: PrefixInfo) -> None:
+    """Probe the Apex REST/servlet bases (Aura prefixes skip classify)."""
+    for path in ("/services/apexrest/", "/apex/"):
+        try:
+            r = f.get(f.url(prefix + path))
+        except (BudgetExceeded, HostNotAllowed):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            out.access[f"path{path}"] = type(exc).__name__
+            continue
+        out.access[f"path{path}"] = (
+            f"status={r.status} {short(r.body or '', 60)}")
+
+
+def classic_controllers(f: Fetcher, prefix: str, out: PrefixInfo,
+                        include_records: bool = True) -> None:
+    """Curated read-only Aura controllers with safe, capped parameters."""
+    if not include_records:
+        return
+    targets = [o for o, v in out.objects.items() if (v.count or 0) > 0]
+    if not targets:
+        return
+    obj = targets[0]
+    reads = (
+        ("SelectableListDataProvider.getItems",
+         "serviceComponent://ui.force.components.controllers.lists."
+         "selectableListDataProvider.SelectableListDataProviderController/"
+         "ACTION$getItems",
+         {"entityNameOrId": obj, "layoutType": "FULL", "pageSize": 10,
+          "currentPage": 0, "useTimeout": False, "getCount": True,
+          "enableRowActions": False}),
+        ("ScopedResults.getLookupItems",
+         "serviceComponent://ui.search.components.forcesearch."
+         "scopedresultsdataprovider.ScopedResultsDataProviderController/"
+         "ACTION$getLookupItems",
+         {"scope": obj, "term": "test", "pageSize": 10, "currentPage": 1,
+          "enableRowActions": False, "additionalFields": [], "useADS": False}),
+    )
+    for label, descriptor, params in reads:
+        try:
+            resp = f.aura(prefix, descriptor, params)
+        except (BudgetExceeded, HostNotAllowed):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            out.access.setdefault("classic_controllers", {})[label] = {
+                "object": obj, "error": type(exc).__name__}
+            continue
+        body = getattr(resp, "body", "") or ""
+        result: dict = {"object": obj,
+                        "status": getattr(resp, "status", 0)}
+        try:
+            payload = json.loads(body)
+            act = (payload.get("actions") or [{}])[0]
+            if isinstance(act, dict):
+                result["state"] = act.get("state", "")
+                errs = act.get("error") or []
+                if isinstance(errs, list) and errs and isinstance(errs[0], dict):
+                    result["error"] = str(errs[0].get("message", ""))[:200]
+                rv = act.get("returnValue")
+                if isinstance(rv, dict):
+                    for key in ("records", "result", "items", "lists"):
+                        if isinstance(rv.get(key), list):
+                            result["items"] = len(rv[key])
+                            break
+        except Exception:  # noqa: BLE001
+            result["state"] = "unparsed"
+        out.access.setdefault("classic_controllers", {})[label] = result
+
+
+def document_path(f: Fetcher, prefix: str, out: PrefixInfo) -> None:
+    """Discover Generic_DocumentDownloadPathUrl via getPageComponent."""
+    descriptor = ("serviceComponent://ui.comm.runtime.components.aura."
+                  "components.siteforce.controller."
+                  "PubliclyCacheableComponentLoaderController/"
+                  "ACTION$getPageComponent")
+    try:
+        resp = f.aura(prefix, descriptor, {})
+    except (BudgetExceeded, HostNotAllowed):
+        raise
+    except Exception as exc:  # noqa: BLE001
+        out.access["getPageComponent"] = type(exc).__name__
+        return
+    body = getattr(resp, "body", "") or ""
+    out.access["getPageComponent"] = f"status={getattr(resp, 'status', 0)}"
+    m = re.search(r'"Generic_DocumentDownloadPathUrl"\s*:\s*"([^"]+)"', body)
+    if m:
+        out.access["document_download_path"] = m.group(1)
+
+
+def access_paths(f: Fetcher, prefix: str, out: PrefixInfo,
+                 include_records: bool = True) -> None:
+    """Guest identity, list views, self-registration, Apex REST, controllers."""
     try:
         resp = f.aura(prefix,
                       "aura://CollectionUiController/ACTION$getProfileMenuResponse",
@@ -624,6 +804,9 @@ def access_paths(f: Fetcher, prefix: str, out: PrefixInfo) -> None:
         out.access["guest_user"] = type(exc).__name__
 
     debug_mode(f, prefix, out)
+    apex_rest(f, prefix, out)
+    classic_controllers(f, prefix, out, include_records=include_records)
+    document_path(f, prefix, out)
 
     objs = [o for o, v in out.objects.items() if (v.count or 0) > 0][:3]
     for obj in objs:

@@ -25,10 +25,11 @@ def run_dir(base: Path) -> Path:
     return cands[-1]
 
 
-def run(seed: str, out: Path, *extra: str) -> int:
+def run(seed: str, out: Path, *extra: str, no_files: bool = True) -> int:
     argv = ["sfdc-autoprobe", "--seed", seed, "--authorized",
             "--max-prefixes", "2", "--max-objects", "8", "--budget", "60",
-            "--rate", "100", "--no-files", "--out", str(out), *extra]
+            "--rate", "100", *(["--no-files"] if no_files else []),
+            "--out", str(out), *extra]
     old = sys.argv
     sys.argv = argv
     try:
@@ -51,7 +52,8 @@ def main() -> int:
         types_file.write_text("# extra types\nExtra_Type__c\n", encoding="utf-8")
         rc = run(f"http://127.0.0.1:{port}/Alpha", out, "--discover",
                  "--defs", str(defs), "--types", str(types_file),
-                 "--max-objects", "30", "--budget", "120")
+                 "--max-objects", "30", "--budget", "120",
+                 "--sid", "SID123", "--token", "TOK123")
         out = run_dir(out)
         print("exit", rc, "out", out.name)
 
@@ -171,6 +173,19 @@ def main() -> int:
         checks["malformed aura"] = (
             rc6 == 0 and run6["prefixes"][0]["tech"] == "non_sf")
 
+        # file bodies: GraphQL VersionData is empty, servlet fallback works
+        out10 = Path(td) / "run-files"
+        rc10 = run(f"http://127.0.0.1:{port}/Alpha", out10,
+                   "--no-oracle", "--budget", "120", no_files=False)
+        out10 = run_dir(out10)
+        run10 = json.load((out10 / "run.json").open())
+        files10 = (run10["prefixes"][0].get("files") or {})
+        checks["servlet file fallback"] = (
+            rc10 == 0 and bool(files10.get("bodies_saved"))
+            and files10["bodies_saved"][0].get("source") == "servlet")
+        checks["legacy document body"] = bool(
+            files10.get("document_bodies"))
+
         # the only write: explicit, scoped, single User field
         srv.writes = []
         srv.debug_mode_value = False
@@ -212,6 +227,18 @@ def main() -> int:
             for p in run_main["prefixes"])
         checks["data api finding"] = any(
             f["rule"] == "DATA_API_OPEN" for f in findings)
+        checks["aura token sent"] = "TOK123" in srv.aura_tokens
+        checks["sid cookie sent"] = any(
+            "sid=SID123" in c for c in srv.cookies)
+        checks["apexrest probed"] = any(
+            str((p.get("access") or {}).get("path/services/apexrest/", ""))
+            .startswith("status=200") for p in run_main["prefixes"])
+        checks["classic controllers"] = any(
+            bool((p.get("access") or {}).get("classic_controllers"))
+            for p in run_main["prefixes"])
+        checks["document path"] = any(
+            (p.get("access") or {}).get("document_download_path")
+            for p in run_main["prefixes"])
         checks["no gaps"] = json.load((out / "summary.json").open())["gaps"] == []
         checks["discovery"] = any(
             p["key"].endswith("/Beta")

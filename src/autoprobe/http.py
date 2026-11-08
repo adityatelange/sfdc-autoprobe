@@ -31,6 +31,7 @@ class Resp:
     body: str
     url: str
     error: str = ""
+    raw: bytes = b""
 
 
 class Transport:
@@ -38,7 +39,8 @@ class Transport:
                  timeout: int = 20, rate: float = 5.0, budget: int = 500,
                  dry_run: bool = False, out: Path | None = None,
                  allow_hosts: set[str] | None = None,
-                 user_agent: str = "sfdc-autoprobe/1.0"):
+                 user_agent: str = "sfdc-autoprobe/1.0",
+                 cookie: str | None = None):
         self.timeout = timeout
         self.rate = rate
         self.budget = budget
@@ -46,6 +48,7 @@ class Transport:
         self.out = out
         self.allow_hosts = allow_hosts
         self.ua = user_agent
+        self.cookie = cookie
         self.sent = 0
         self._last = 0.0
         self.log: list[dict] = []
@@ -86,12 +89,18 @@ class Transport:
         self._throttle()
         self.sent += 1
 
+    def _headers(self, headers: dict | None = None) -> dict:
+        hdrs = {"User-Agent": self.ua, "Accept": "*/*"}
+        if self.cookie:
+            hdrs["Cookie"] = self.cookie
+        hdrs.update(headers or {})
+        return hdrs
+
     # -- requests ---------------------------------------------------------
     def request(self, method: str, url: str, *, data: bytes | None = None,
                 headers: dict | None = None, follow: bool = False) -> Resp:
         self._gate(url)
-        hdrs = {"User-Agent": self.ua, "Accept": "*/*"}
-        hdrs.update(headers or {})
+        hdrs = self._headers(headers)
 
         if self.dry_run:
             resp = Resp(0, {}, "", url, "dry-run")
@@ -117,6 +126,27 @@ class Transport:
     def get(self, url: str, **kw) -> Resp:
         return self.request("GET", url, **kw)
 
+    def get_bytes(self, url: str, *, max_bytes: int = 8_000_000) -> Resp:
+        """GET that preserves binary bodies (documents, attachments)."""
+        self._gate(url)
+        hdrs = self._headers()
+        if self.dry_run:
+            resp = Resp(0, {}, "", url, "dry-run")
+            self._record("GET", url, resp)
+            return resp
+        req = urllib.request.Request(url, headers=hdrs, method="GET")
+        try:
+            with self.opener.open(req, timeout=self.timeout) as r:
+                raw = r.read(max_bytes)
+                resp = Resp(r.status, dict(r.headers), "", url, raw=raw)
+        except urllib.error.HTTPError as exc:
+            raw = exc.read(max_bytes)
+            resp = Resp(exc.code, dict(exc.headers or {}), "", url, raw=raw)
+        except Exception as exc:  # noqa: BLE001
+            resp = Resp(0, {}, "", url, f"{type(exc).__name__}: {exc}")
+        self._record("GET", url, resp)
+        return resp
+
     def post_form(self, url: str, fields: dict[str, str]) -> Resp:
         from urllib.parse import urlencode
         return self.request(
@@ -132,13 +162,13 @@ class Transport:
 
     # -- evidence ---------------------------------------------------------
     def _record(self, method: str, url: str, resp: Resp) -> None:
+        payload = resp.raw or (resp.body or "").encode()
         rec = {
             "n": self.sent, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                                 time.gmtime()),
             "method": method, "url": url, "status": resp.status,
-            "bytes": len(resp.body or ""),
-            "sha1": hashlib.sha1((resp.body or "").encode()).hexdigest()
-            if resp.body else "",
+            "bytes": len(payload),
+            "sha1": hashlib.sha1(payload).hexdigest() if payload else "",
             "error": resp.error,
         }
         self.log.append(rec)

@@ -22,10 +22,12 @@ from autoprobe.classify import parse_aura  # noqa: E402
 from autoprobe.cli import (non_negative_float, non_negative_int,  # noqa: E402
                            positive_int)
 from autoprobe.client import (Fetcher, MethodInfo, PrefixInfo, Run,  # noqa: E402
-                              classify_method, split_apex_class)
+                              Verdict, classify_method, split_apex_class)
 from autoprobe.http import Resp, Transport  # noqa: E402
-from autoprobe.objects import (_errors_for_object, data_api,  # noqa: E402
-                               debug_mode, set_debug_mode, site_map)
+from autoprobe.objects import (_errors_for_object, _save_one_body,  # noqa: E402
+                               apex_rest, classic_controllers, data_api,
+                               debug_mode, document_path, set_debug_mode,
+                               site_map)
 from autoprobe.outputs import findings  # noqa: E402
 
 
@@ -265,6 +267,104 @@ def test_site_map_sources() -> int:
     return 8
 
 
+def test_auth_wiring() -> int:
+    """--sid becomes a Cookie header; --token reaches aura.token."""
+    with tempfile.TemporaryDirectory() as td:
+        f = Fetcher(Path(td), scheme="http", budget=5, rate=0,
+                    sid="SID1", token="TOK1")
+        assert f.t.cookie == "sid=SID1", f.t.cookie
+        assert f.token == "TOK1", f.token
+        seen: dict = {}
+
+        def post_form(url: str, fields: dict, *, save: str = ""):
+            seen.update(fields)
+            return Resp(200, {}, "{}", url)
+
+        f.post_form = post_form  # type: ignore[method-assign]
+        f.aura("/p", "desc", {})
+        assert seen["aura.token"] == "TOK1", seen
+        f2 = Fetcher(Path(td), scheme="http", budget=5, rate=0, sid="sid=ABC")
+        assert f2.t.cookie == "sid=ABC", f2.t.cookie
+    return 4
+
+
+def test_access_paths_extras() -> int:
+    """Apex REST, classic controllers, and getPageComponent are all probed."""
+    class Fake:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def url(self, path: str) -> str:
+            return "http://example.test" + path
+
+        def get(self, url: str):
+            return Resp(200, {}, '{"ok":true}', url)
+
+        def aura(self, prefix: str, descriptor: str, params: dict, **kw):
+            self.calls.append(descriptor)
+            if descriptor.endswith("getPageComponent"):
+                rv = {"Generic_DocumentDownloadPathUrl":
+                      "/sfc/servlet.shepherd/version/download/{id}"}
+                return Resp(200, {}, json.dumps(
+                    {"actions": [{"state": "SUCCESS", "returnValue": rv}]}), "u")
+            rv = {"records": [{"Id": "001000000000001"}]}
+            return Resp(200, {}, json.dumps(
+                {"actions": [{"state": "SUCCESS", "returnValue": rv}]}), "u")
+
+    out = PrefixInfo(host="h", prefix="/p", tech="aura")
+    out.objects["Account"] = Verdict("Account", "n", count=1)
+    f = Fake()
+    apex_rest(f, "/p", out)  # type: ignore[arg-type]
+    classic_controllers(f, "/p", out)  # type: ignore[arg-type]
+    document_path(f, "/p", out)  # type: ignore[arg-type]
+    assert out.access["path/services/apexrest/"].startswith("status=200")
+    assert out.access["path/apex/"].startswith("status=200")
+    classic = out.access["classic_controllers"]
+    assert classic["SelectableListDataProvider.getItems"]["items"] == 1, classic
+    assert classic["ScopedResults.getLookupItems"]["items"] == 1, classic
+    assert out.access["document_download_path"].endswith("{id}"), out.access
+    return 5
+
+
+def test_document_download_fallback() -> int:
+    """When GraphQL has no VersionData, fetch the body via the servlet."""
+    class FakeT:
+        def __init__(self) -> None:
+            self.urls: list[str] = []
+            self.saved: tuple[str, bytes] | None = None
+
+        def get_bytes(self, url: str, max_bytes: int = 8_000_000):
+            self.urls.append(url)
+            return Resp(200, {}, "", url, raw=b"%PDF-1.7 body")
+
+        def save_bytes(self, name: str, data: bytes) -> None:
+            self.saved = (name, data)
+
+    class Fake:
+        def __init__(self) -> None:
+            self.t = FakeT()
+
+        def url(self, path: str) -> str:
+            return "http://example.test" + path
+
+        def gql(self, prefix: str, query: str):
+            return {}
+
+    out = PrefixInfo(host="h", prefix="/p", tech="aura")
+    out.access["document_download_path"] = (
+        "/sfc/servlet.shepherd/version/download/{id}")
+    f = Fake()
+    _save_one_body(f, "/p", out,  # type: ignore[arg-type]
+                   {"Id": "068000000000001",
+                    "PathOnClient": {"value": "statement.pdf"}})
+    assert out.files["source"] == "servlet", out.files
+    assert out.files["kind"] == "pdf", out.files
+    assert out.files["bodies_saved"][0]["source"] == "servlet", out.files
+    assert f.t.urls and f.t.urls[0].endswith("068000000000001"), f.t.urls
+    assert f.t.saved and f.t.saved[1].startswith(b"%PDF"), f.t.saved
+    return 5
+
+
 def test_debug_mode() -> int:
     """Read the guest debug-mode flag; never issue the enabling write."""
     class Fake:
@@ -466,8 +566,9 @@ def main() -> int:
                test_malformed_aura, test_proxy_wiring,
                test_probe_outcome, test_pageloader_attrs,
                test_apex_namespaces, test_probe_namespace, test_data_api,
-               test_site_map_sources, test_debug_mode, test_set_debug_mode,
-               test_debug_finding):
+               test_site_map_sources, test_auth_wiring,
+               test_access_paths_extras, test_document_download_fallback,
+               test_debug_mode, test_set_debug_mode, test_debug_finding):
         n = fn()
         print(f"PASS {fn.__name__} ({n})")
         total += n
