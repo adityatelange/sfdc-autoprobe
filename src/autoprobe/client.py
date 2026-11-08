@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .net import HostNotAllowed, Transport, BudgetExceeded  # re-export
+from .http import HostNotAllowed, Transport, BudgetExceeded  # re-export
 
 AURA_PATH = "/s/sfsites/aura"
 CONFIG_DESC = ("serviceComponent://ui.force.components.controllers.hostConfig."

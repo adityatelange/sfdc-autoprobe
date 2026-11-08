@@ -21,7 +21,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from .core import Fetcher, MethodInfo, PrefixInfo, classify_method, short
+from .client import Fetcher, MethodInfo, PrefixInfo, classify_method, short
 
 APEX_ACTION_RE = re.compile(r"apex://([A-Za-z][A-Za-z0-9_]{1,60})/ACTION\$([A-Za-z0-9_]+)")
 LWR_APEX_RE = re.compile(r"@salesforce/apex/([A-Za-z][A-Za-z0-9_]{1,60})\.([A-Za-z0-9_]+)")

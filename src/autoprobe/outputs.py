@@ -5,7 +5,7 @@ import csv
 import json
 from pathlib import Path
 
-from .core import Run
+from .client import Run
 
 VERDICTS = {"n", "0", "not_in_schema", "no_access", "error"}
 SEV_ORDER = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3, "Info": 4}

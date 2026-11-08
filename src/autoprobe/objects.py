@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import base64
 import json
+import json
 import re
 
-from .core import Fetcher, PrefixInfo, Verdict, short
-from .probe import CONFIG_DESC, parse_aura
+from .client import Fetcher, PrefixInfo, Verdict, short
+from .classify import CONFIG_DESC, parse_aura
 
 STANDARD_OBJECTS = [
     "Note", "Attachment", "ContentNote", "ContentDocument", "ContentVersion",
@@ -142,6 +143,49 @@ def counts(f: Fetcher, prefix: str, objects: list[str], out: PrefixInfo,
                 out.objects[o] = Verdict(o, "no_access", note="no count")
 
 
+SKIP_FIELDS = ("VersionData", "Body", "ContentBody", "Geolocation",
+               "Address", "BillingAddress", "ShippingAddress")
+SAFE_TYPES = {"String", "TextArea", "Picklist", "DateTime", "Date", "Boolean",
+              "Currency", "Double", "Int", "Long", "Percent", "Email", "Phone",
+              "Url", "Time", "AutoNumber"}
+
+
+def describe(f: Fetcher, prefix: str, out: PrefixInfo, obj: str) -> list[str]:
+    """Field API names for an object, cached in out.access['field_cache']."""
+    cache = out.access.setdefault("field_cache", {})
+    if obj in cache:
+        return cache[obj]
+    names: list[str] = []
+    try:
+        resp = f.aura(prefix,
+                      "aura://RecordUiController/ACTION$getObjectInfo",
+                      {"objectApiName": obj})
+        payload = json.loads(getattr(resp, "body", "") or "{}")
+        rv = (payload.get("actions") or [{}])[0].get("returnValue") or {}
+        fields = rv.get("fields") or {}
+        items = (list(fields.values()) if isinstance(fields, dict)
+                 else [x for x in fields if isinstance(x, dict)])
+        for meta in items:
+            if not isinstance(meta, dict):
+                continue
+            if meta.get("compound"):
+                continue
+            if meta.get("dataType") not in SAFE_TYPES:
+                continue
+            if meta.get("apiName"):
+                names.append(meta["apiName"])
+    except Exception:  # noqa: BLE001
+        names = []
+    if not names:
+        names = re.findall(r'"apiName"\s*:\s*"([A-Za-z0-9_]+)"',
+                           getattr(resp, "body", "") or "") if 'resp' in dir() else []
+    names = [n for n in dict.fromkeys(names)
+             if n and n != obj and n != "Id"
+             and not any(k.lower() in n.lower() for k in SKIP_FIELDS)]
+    cache[obj] = names[:90]
+    return cache[obj]
+
+
 def fields(f: Fetcher, prefix: str, out: PrefixInfo,
            max_describe: int = 5) -> None:
     pii = re.compile(r"(?i)(applicant|contact|customer|account|address|bank|"
@@ -150,22 +194,16 @@ def fields(f: Fetcher, prefix: str, out: PrefixInfo,
     targets = [o for o, v in out.objects.items()
                if (v.count or 0) > 0 or pii.search(o)]
     for o in targets[:max_describe]:
-        try:
-            resp = f.aura(prefix,
-                          "aura://RecordUiController/ACTION$getObjectInfo",
-                          {"objectApiName": o})
-            body = getattr(resp, "body", "") or ""
-            names = re.findall(r'"apiName"\s*:\s*"([A-Za-z0-9_]+)"', body)
-            if names:
-                out.access.setdefault("fields", {})[o] = sorted(set(names))[:200]
-        except Exception as exc:  # noqa: BLE001
-            out.errors.append(f"describe/{o}: {type(exc).__name__}")
+        names = describe(f, prefix, out, o)
+        if names:
+            out.access.setdefault("fields", {})[o] = names
 
 
 def files(f: Fetcher, prefix: str, out: PrefixInfo,
           max_store: int = 1_000_000, sample: int = 5,
-          force: bool = False, body: bool = True) -> None:
-    """Count both file objects, inventory `sample` versions, read one body."""
+          force: bool = False, body: bool = True,
+          bodies: int = 5) -> None:
+    """Count both file objects, inventory samples, save up to `bodies` bodies."""
     info: dict = {}
     for o in ("ContentDocument", "ContentVersion"):
         v = out.objects.get(o)
@@ -179,7 +217,6 @@ def files(f: Fetcher, prefix: str, out: PrefixInfo,
             return
         out.files["forced"] = True
 
-    # 1. metadata inventory (no bodies)
     q = ("query q { uiapi { query { ContentVersion(first:%d) { edges { node { "
          "Id PathOnClient { value } FileExtension { value } "
          "ContentSize { value } } } } } } }" % max(1, sample))
@@ -198,16 +235,21 @@ def files(f: Fetcher, prefix: str, out: PrefixInfo,
         out.files["body_skipped"] = True
         return
 
-    # 2. smallest entry that fits the store cap
-    pick = None
-    for n in inv:
+    picks = []
+    for n in sorted(inv, key=lambda x: ((x.get("ContentSize") or {}).get("value") or 0)):
         size = (n.get("ContentSize") or {}).get("value") or 0
         if size and size <= max_store:
-            if pick is None or size < ((pick.get("ContentSize") or {}).get("value") or 0):
-                pick = n
-    if not pick:
+            picks.append(n)
+    picks = picks[:max(0, bodies)]
+    if not picks:
         return
+    out.files["bodies_saved"] = []
+    for pick in picks:
+        _save_one_body(f, prefix, out, pick, max_store)
 
+
+def _save_one_body(f: Fetcher, prefix: str, out: PrefixInfo,
+                   pick: dict, max_store: int = 1_000_000) -> None:
     q2 = ('query q { uiapi { query { ContentVersion(first:1, where: { Id: { eq: "'
           + str(pick.get("Id")) + '" } }) { edges { node { Id VersionData '
           '{ value } } } } } } }')
@@ -222,38 +264,73 @@ def files(f: Fetcher, prefix: str, out: PrefixInfo,
             and b"," in raw[:256]:
         kind = "csv/text"
     name = ((pick.get("PathOnClient") or {}).get("value"))
-    out.files.update({
-        "sampled_id": pick.get("Id"),
-        "sampled_name": name,
-        "sampled_bytes": len(raw),
-        "kind": kind,
-        "stored": len(raw) <= max_store,
-        "magic_hex": raw[:8].hex(),
-    })
+    out.files.setdefault("bodies_saved", []).append(
+        {"id": pick.get("Id"), "name": name, "bytes": len(raw), "kind": kind})
+    if "sampled_id" not in out.files:
+        out.files.update({
+            "sampled_id": pick.get("Id"),
+            "sampled_name": name,
+            "sampled_bytes": len(raw),
+            "kind": kind,
+            "stored": len(raw) <= max_store,
+            "magic_hex": raw[:8].hex(),
+        })
     if raw and len(raw) <= max_store and name:
         safe = re.sub(r"[^A-Za-z0-9_.-]", "_", name)
         f.t.save_bytes(f"file-{pick.get('Id')}-{safe}", raw)
 
 
-def history_samples(f: Fetcher, prefix: str, out: PrefixInfo,
-                    max_objects: int = 3, rows: int = 3) -> None:
-    """Read a few history rows using the typed value fields (OldvalString)."""
-    hist = [o for o, v in out.objects.items()
-            if o.endswith("__History") and (v.count or 0) > 0][:max_objects]
-    for obj in hist:
-        q = ("query q { uiapi { query { %s(first:%d) { edges { node { Id "
-             "ParentId { value } Field { value } DataType { value } "
-             "OldvalString { value } NewvalString { value } "
-             "CreatedDate { value } } } } } } }" % (obj, rows))
-        try:
-            value = f.gql(prefix, q)
-            data = (value or {}).get("data") or {}
-            qblock = (data.get("uiapi") or {}).get("query") or {}
-            node = qblock.get(obj) or {}
-            recs = [e.get("node") for e in (node.get("edges") or [])]
-            out.access.setdefault("history_samples", {})[obj] = recs
-        except Exception as exc:  # noqa: BLE001
-            out.errors.append(f"history/{obj}: {type(exc).__name__}")
+def sample_records(f: Fetcher, prefix: str, out: PrefixInfo,
+                   n: int = 5, max_objects: int = 10) -> None:
+    """Save up to `n` records per accessible object as evidence."""
+    if n <= 0:
+        return
+    skip = ("__History", "__Share", "__ChangeEvent", "__Feed")
+    targets = [o for o, v in out.objects.items()
+               if v.verdict == "n" and (v.count or 0) > 0
+               and not o.endswith(skip)
+               and o not in ("ContentDocument", "ContentVersion",
+                             "Attachment", "Document")][:max_objects]
+    saved = {}
+    for obj in targets:
+        take = min(n, out.objects[obj].count or n)
+        cols = list(describe(f, prefix, out, obj))
+        recs: list = []
+        for _ in range(10):
+            recs, bad = _records(f, prefix, obj, take,
+                                 ["Id"] + [f"{c} {{ value }}" for c in cols])
+            if recs:
+                break
+            if not bad:
+                break
+            cols = [c for c in cols if c not in bad]
+        if not recs:
+            recs, _ = _records(f, prefix, obj, take, ["Id", "Name { value }"])
+        if not recs:
+            recs, _ = _records(f, prefix, obj, take, ["Id"])
+        if not recs:
+            continue
+        f.t.save(f"samples-{obj}.json", json.dumps(recs, indent=1))
+        saved[obj] = {"records": len(recs), "fields": len(recs[0]) - 1}
+    if saved:
+        out.access["samples"] = saved
+
+
+def _records(f: Fetcher, prefix: str, obj: str, take: int,
+             cols: list[str]) -> tuple[list, set[str]]:
+    sel = " ".join(cols)
+    value = f.gql(prefix, "query q { uiapi { query { %s(first:%d) { edges { "
+                          "node { %s } } } } } }" % (obj, take, sel))
+    data = (value or {}).get("data") or {}
+    qblock = (data.get("uiapi") or {}).get("query") or {}
+    node = qblock.get(obj) or {}
+    recs = [e.get("node") for e in (node.get("edges") or [])]
+    bad: set[str] = set()
+    for e in (value or {}).get("errors") or []:
+        msg = str(e.get("message", ""))
+        bad |= set(re.findall(r"/node/([A-Za-z][A-Za-z0-9_]*)\)", msg))
+        bad |= set(re.findall(r"Field 'value' in type '([A-Za-z][A-Za-z0-9_]*)'", msg))
+    return recs, bad
 
 
 def access_paths(f: Fetcher, prefix: str, out: PrefixInfo) -> None:

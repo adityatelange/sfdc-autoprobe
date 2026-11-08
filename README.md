@@ -48,6 +48,35 @@ sfdc-autoprobe --seed https://host/ --authorized --discover --insecure
 9. class-existence oracle on every discovered class - **never executes a method**
 10. optional: read-only probes with `--probe-read` + `--allow-list`
 
+## Data handling - no bulk dump
+
+| Query | What comes back | Stored |
+| --- | --- | --- |
+| object counts | `first:1 { totalCount }` - **no nodes** | count only |
+| `EntityDefinition` | API names | names |
+| field describe | field metadata | names |
+| file layer | `ContentVersion(first:5)` metadata | id/name/size |
+| record samples | `{object}(first:5)` with **all safe scalar fields** | ≤5 per object |
+| file body | `VersionData` of the **smallest 5** entries, each ≤1 MB | ≤5 bodies |
+| history | ≤3 objects × 3 rows, `OldvalString`/`NewvalString` | ≤9 rows |
+| access paths | guest user id, list-view names/ids | ids |
+
+Record samples carry the object's full scalar field set (String, TextArea,
+Picklist, DateTime, Date, Boolean, Currency, Double, Int, Percent, Email, Phone,
+Url) - references, compounds and base64 fields are excluded, and any field the
+API rejects is dropped and the query retried. Defaults: **5 records per accessible object**
+and **5 file bodies per site** (each ≤1 MB), plus 9 history rows maximum.
+`--samples N` changes the count.
+
+For zero record data:
+
+```bash
+--counts-only     # no history rows, no VersionData body - counts/metadata only
+```
+
+`--counts-only` still reads `ContentVersion` metadata (names and sizes) but never
+requests the body.
+
 ## Why Aura needs one captured HAR (and cannot be fully automatic)
 
 Three facts, verified on the live sites:
@@ -95,6 +124,8 @@ A saved `auraCmpDef` bundle works the same way with `--bundles capture.js`.
 | `--fast` | no oracle, 3 describes, 20 objects |
 | `--no-fields`, `--no-files`, `--no-oracle` | skip layers |
 | `--force-files` | query `ContentVersion`/`VersionData` even at count 0 |
+| `--samples N` | records/bodies saved per accessible object (default 5) |
+| `--counts-only` | no record data: no history rows, no file body |
 | `--defs FILE` | auraCmpDef ids (one per line) |
 | `--defs-from FILE` | harvest `_def` ids from a HAR / HTML / JS |
 | `--bundles FILE\|DIR` | parse saved auraCmpDef bundles offline |
@@ -141,18 +172,29 @@ uv run python tests/test_smoke.py      # 12 checks, local mock, no external traf
 ## Layout
 
 ```
-src/autoprobe/
-  cli.py         arguments + orchestration
-  net.py         stdlib HTTP (proxy, TLS, rate, budget, evidence)
-  core.py        models, Fetcher, Aura/GraphQL helpers, method classifier
-  discovery.py   robots, sitemaps, routes, LWR views
-  probe.py       prefix classification + access paths
-  objects.py     object map, matrix, fields, files, history
-  aura_defs.py   route table, pageLoader, def fetching, bundle parsing
-  state.py       per-site capture registry
-  apex.py        descriptors, class oracle, allow-listed reads
-  graph.py       graph, findings, matrix/diff writers
-tests/
-  mock_server.py local Experience Cloud mock
-  test_smoke.py  end-to-end test
+autoprobe/                 the scanner (this package)
+├── pyproject.toml         uv/pip metadata, console script
+├── README.md              this file
+├── .gitignore
+├── src/autoprobe/
+│   ├── cli.py             arguments + orchestration
+│   ├── http.py            stdlib transport: proxy, TLS, rate, budget, evidence
+│   ├── client.py          Fetcher: Aura + GraphQL helpers, method classifier
+│   ├── discovery.py       robots, sitemaps, routes, LWR views
+│   ├── classify.py        prefix verdict: aura | lwr | vf | denied | dead
+│   ├── objects.py         object map, count matrix, fields, file layer
+│   ├── history.py         typed history rows (OldvalString/NewvalString)
+│   ├── aura.py            route table, pageLoader, def fetch, bundle parse
+│   ├── apex.py            descriptors, class oracle, allow-listed reads
+│   ├── outputs.py         graph, matrix/methods csv, findings, diff
+│   └── state.py           per-site capture registry
+└── tests/
+    ├── mock_server.py     local Experience Cloud mock
+    └── test_smoke.py      12 end-to-end checks, no external traffic
+├── legacy/                    older one-off scripts, not part of the package
+└── bin/                       shared venv (python, uv tooling)
 ```
+
+Each run writes one self-contained directory (`run.json`, `matrix.csv`,
+`methods.csv`, `findings.json`, `graph.*`, `map.md`, `diff.csv`,
+`evidence.jsonl`, `raw/`).

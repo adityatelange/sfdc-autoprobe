@@ -20,15 +20,16 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from .apex import class_oracle, enumerate_all, probe_reads
-from .aura_defs import defs_from_file, harvest_defs, load_lines, parse_bundles
+from .aura import defs_from_file, harvest_defs, load_lines, parse_bundles
 from .state import DEFAULT_STATE, load as state_load, lookup, record, save as state_save
-from .core import BudgetExceeded, Fetcher, HostNotAllowed, PrefixInfo, Run
+from .client import BudgetExceeded, Fetcher, HostNotAllowed, PrefixInfo, Run
 from .discovery import bootstrap_routes, from_page, from_sitemaps
-from .graph import (build_graph, compare, completeness, findings,
+from .outputs import (build_graph, compare, completeness, findings,
                     load_baseline, write_diff, write_outputs)
+from .history import history_samples
 from .objects import (access_paths, counts, fields, files,
-                      history_samples, site_map)
-from .probe import classify
+                      sample_records, site_map)
+from .classify import classify
 
 
 def load_scope(path: str) -> set[str]:
@@ -73,6 +74,8 @@ def main() -> int:
     ap.add_argument("--discover", action="store_true")
     ap.add_argument("--no-fields", action="store_true")
     ap.add_argument("--no-files", action="store_true")
+    ap.add_argument("--samples", type=int, default=5,
+                    help="records/bodies saved per accessible object (default 5)")
     ap.add_argument("--counts-only", action="store_true",
                     help="no record data at all: no history rows, no file body")
     ap.add_argument("--force-files", action="store_true",
@@ -114,8 +117,13 @@ def main() -> int:
         print(f"refusing: {scope_host} not in --scope", file=sys.stderr)
         return 2
 
-    out = Path(args.out) if args.out else Path(
-        f"autoprobe-{seed_host}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    base = Path(args.out) if args.out else Path("runs") / seed_host.replace(":", "_")
+    out = base / stamp
+    n = 2
+    while out.exists():
+        out = base / f"{stamp}-{n}"
+        n += 1
 
     scheme = urlparse(args.seed).scheme or "https"
     f = Fetcher(out, scheme=scheme, proxy=args.proxy, insecure=args.insecure,
@@ -208,11 +216,13 @@ def main() -> int:
                     access_paths(f, prefix, p)
                     if not args.counts_only:
                         history_samples(f, prefix, p)
+                        sample_records(f, prefix, p, n=args.samples)
                     if not args.no_fields:
                         fields(f, prefix, p, max_describe=describe_cap)
                     if not args.no_files:
                         files(f, prefix, p, force=args.force_files,
-                              body=not args.counts_only)
+                              body=not args.counts_only,
+                              bodies=max(0, args.samples))
                 except BudgetExceeded:
                     raise
                 except Exception as exc:  # noqa: BLE001

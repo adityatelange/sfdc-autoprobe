@@ -4,10 +4,10 @@ from __future__ import annotations
 import json
 import re
 
-from .aura_defs import acquire_via_pageloader, from_components, from_defs
-from .core import Fetcher, MethodInfo, PrefixInfo, classify_method, short
+from .aura import acquire_via_pageloader, from_components, from_defs
+from .client import Fetcher, MethodInfo, PrefixInfo, classify_method, short
 from .discovery import lwr_views
-from .probe import LWR_BRIDGE
+from .classify import LWR_BRIDGE
 
 APEX_RE = re.compile(r"@salesforce/apex/([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)")
 AURA_APEX_RE = re.compile(r"apex://([A-Za-z0-9_]+)/ACTION\$([A-Za-z0-9_]+)")

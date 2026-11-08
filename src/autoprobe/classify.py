@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import re
 
-from .core import BudgetExceeded, Fetcher, PrefixInfo, short
+from .client import BudgetExceeded, Fetcher, PrefixInfo, short
 
 CONFIG_DESC = ("serviceComponent://ui.force.components.controllers.hostConfig."
                "HostConfigController/ACTION$getConfigData")

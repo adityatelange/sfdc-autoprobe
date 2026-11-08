@@ -20,6 +20,11 @@ from mock_server import make_server  # noqa: E402
 from autoprobe import cli  # noqa: E402
 
 
+def run_dir(base: Path) -> Path:
+    subs = [p for p in base.iterdir() if p.is_dir()]
+    return sorted(subs)[-1]
+
+
 def run(seed: str, out: Path, *extra: str) -> int:
     argv = ["sfdc-autoprobe", "--seed", seed, "--authorized",
             "--max-prefixes", "2", "--max-objects", "8", "--budget", "60",
@@ -44,7 +49,8 @@ def main() -> int:
         defs.write_text("sitelayout://siteforce-generatedpage-mock.c1\n")
         rc = run(f"http://127.0.0.1:{port}/Alpha", out, "--discover",
                  "--defs", str(defs))
-        print("exit", rc)
+        out = run_dir(out)
+        print("exit", rc, "out", out.name)
 
         matrix = {r["object"]: r for r in
                   csv.DictReader((out / "matrix.csv").open())}
@@ -77,6 +83,7 @@ def main() -> int:
             "--state", str(state))
         out3 = Path(td) / "run-reg-reuse"
         run(f"http://127.0.0.1:{port}/Alpha", out3, "--state", str(state))
+        out3 = run_dir(out3)
         reg_methods = list(csv.DictReader((out3 / "methods.csv").open()))
         checks["registry reuse"] = any(
             m["class"] == "MockRegController" and m["method"] == "getReg"
