@@ -288,13 +288,22 @@ h1{font-size:20px;margin:0 0 4px}
 h2{font-size:15px;margin:32px 0 10px;border-bottom:1px solid var(--line);
   padding-bottom:6px}
 .sub{color:var(--muted);font-size:13px;margin:0 0 20px}
-table{width:100%;border-collapse:collapse;font-size:13px}
+table{width:100%;border-collapse:collapse;font-size:13px;
+  table-layout:auto}
 th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);
   vertical-align:top}
 th{color:var(--muted);font-weight:600;font-size:12px;
   text-transform:uppercase;letter-spacing:.03em}
 tbody tr:hover{background:var(--card)}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+/* numeric columns: right-aligned, tabular figures so digits line up by
+   place value (7 under the 0 of 100), monospace for even spacing */
+.num{text-align:right;white-space:nowrap;
+  font-variant-numeric:tabular-nums;
+  font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+th.num{text-align:right}
+/* short code / status cells should not wrap; let free-text columns reflow */
+td.nowrap,th.nowrap{white-space:nowrap}
 .badge{display:inline-block;padding:1px 7px;border-radius:4px;font-size:11px;
   font-weight:700;color:#fff;white-space:nowrap}
 .b-Critical{background:var(--crit)}.b-High{background:var(--high)}
@@ -305,7 +314,6 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
 .v-error{color:var(--crit)}
 .tech{font-weight:600}
 .muted{color:var(--muted)}
-.right{text-align:right}
 .empty{color:var(--muted);font-style:italic;padding:12px 0}
 footer{margin-top:40px;color:var(--muted);font-size:12px}
 @media print{tbody tr:hover{background:none}tr{break-inside:avoid}}
@@ -330,15 +338,17 @@ def _report_html(run: Run, gaps: list[str]) -> str:
     if run.findings:
         rows = sorted(run.findings, key=lambda f: SEV_ORDER.get(
             f.get("severity"), 9))
-        parts.append("<table><thead><tr><th>severity</th><th>rule</th>"
-                     "<th>where</th><th>object</th><th>detail</th>"
-                     "</tr></thead><tbody>")
+        parts.append('<table><thead><tr><th class="nowrap">severity</th>'
+                     '<th class="nowrap">rule</th>'
+                     '<th class="nowrap">where</th><th>object</th>'
+                     "<th>detail</th></tr></thead><tbody>")
         for f in rows:
             sev = f.get("severity", "Info")
             parts.append(
-                f'<tr><td><span class="badge b-{sev}">{sev}</span></td>'
-                f'<td><code>{_esc(f.get("rule"))}</code></td>'
-                f'<td class="muted">{_esc(f.get("where"))}</td>'
+                f'<tr><td class="nowrap">'
+                f'<span class="badge b-{sev}">{sev}</span></td>'
+                f'<td class="nowrap"><code>{_esc(f.get("rule"))}</code></td>'
+                f'<td class="muted nowrap">{_esc(f.get("where"))}</td>'
                 f'<td>{_esc(f.get("object"))}</td>'
                 f'<td>{_esc(f.get("detail"))}</td></tr>')
         parts.append("</tbody></table>")
@@ -357,17 +367,18 @@ def _report_html(run: Run, gaps: list[str]) -> str:
             f'<span class="tech">{_esc(p.key)}</span> '
             f'<span class="muted">{_esc(p.tech)}'
             + (f' · {_esc(p.org)}' if p.org else "") + '</span></h3>')
-        parts.append("<table><thead><tr><th>object</th><th>verdict</th>"
-                     '<th class="right">count</th><th>note</th>'
+        parts.append("<table><thead><tr><th>object</th>"
+                     '<th class="nowrap">verdict</th>'
+                     '<th class="num">count</th><th>note</th>'
                      "</tr></thead><tbody>")
         for o, v in sorted(p.objects.items(),
                            key=lambda kv: (SEV_ORDER.get("", 9),
                                            -(kv[1].count or 0), kv[0])):
             label = VERDICT_LABEL.get(v.verdict, v.verdict)
             parts.append(
-                f'<tr><td><code>{_esc(o)}</code></td>'
-                f'<td class="v v-{_esc(v.verdict)}">{_esc(label)}</td>'
-                f'<td class="right">{"" if v.count is None else v.count}</td>'
+                f'<tr><td class="nowrap"><code>{_esc(o)}</code></td>'
+                f'<td class="v nowrap v-{_esc(v.verdict)}">{_esc(label)}</td>'
+                f'<td class="num">{"" if v.count is None else v.count}</td>'
                 f'<td class="muted">{_esc(v.note)}</td></tr>')
         parts.append("</tbody></table>")
     if not any_obj:
@@ -377,19 +388,21 @@ def _report_html(run: Run, gaps: list[str]) -> str:
     all_methods = [(p, m) for p in run.prefixes for m in p.methods]
     if all_methods:
         parts.append("<h2>apex methods</h2>")
-        parts.append("<table><thead><tr><th>class</th><th>method</th>"
-                     "<th>class.</th><th>where</th><th>source</th>"
+        parts.append('<table><thead><tr><th class="nowrap">class</th>'
+                     '<th class="nowrap">method</th>'
+                     '<th class="nowrap">class.</th>'
+                     '<th class="nowrap">where</th><th>source</th>'
                      "</tr></thead><tbody>")
         cls_color = {"read": "var(--good)", "write": "var(--high)",
                      "unknown": "var(--med)"}
         for p, m in all_methods:
             col = cls_color.get(m.classification, "var(--fg)")
             parts.append(
-                f'<tr><td><code>{_esc(m.cls)}</code></td>'
-                f'<td><code>{_esc(m.method)}</code></td>'
-                f'<td style="color:{col};font-weight:600">'
+                f'<tr><td class="nowrap"><code>{_esc(m.cls)}</code></td>'
+                f'<td class="nowrap"><code>{_esc(m.method)}</code></td>'
+                f'<td class="nowrap" style="color:{col};font-weight:600">'
                 f'{_esc(m.classification)}</td>'
-                f'<td class="muted">{_esc(p.key)}</td>'
+                f'<td class="muted nowrap">{_esc(p.key)}</td>'
                 f'<td class="muted">{_esc(m.source)}</td></tr>')
         parts.append("</tbody></table>")
 
