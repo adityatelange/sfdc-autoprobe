@@ -21,8 +21,8 @@ from autoprobe import cli  # noqa: E402
 
 
 def run_dir(base: Path) -> Path:
-    subs = [p for p in base.iterdir() if p.is_dir()]
-    return sorted(subs)[-1]
+    cands = sorted(base.parent.glob(base.name + "_*"))
+    return cands[-1]
 
 
 def run(seed: str, out: Path, *extra: str) -> int:

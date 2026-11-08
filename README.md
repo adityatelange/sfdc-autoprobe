@@ -195,6 +195,8 @@ autoprobe/                 the scanner (this package)
 └── bin/                       shared venv (python, uv tooling)
 ```
 
-Each run writes one self-contained directory (`run.json`, `matrix.csv`,
+Every run writes to `<--out>_<epoch>` (default `run-<host>_<epoch>`), e.g.
+`--out run-hello` → `run-hello_1793972308/`. Each directory is self-contained
+(`run.json`, `matrix.csv`,
 `methods.csv`, `findings.json`, `graph.*`, `map.md`, `diff.csv`,
 `evidence.jsonl`, `raw/`).

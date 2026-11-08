@@ -117,12 +117,12 @@ def main() -> int:
         print(f"refusing: {scope_host} not in --scope", file=sys.stderr)
         return 2
 
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    base = Path(args.out) if args.out else Path("runs") / seed_host.replace(":", "_")
-    out = base / stamp
+    stamp = int(datetime.now(timezone.utc).timestamp())
+    base = args.out if args.out else f"run-{seed_host.replace(':', '_')}"
+    out = Path(f"{base}_{stamp}")
     n = 2
     while out.exists():
-        out = base / f"{stamp}-{n}"
+        out = Path(f"{base}_{stamp}-{n}")
         n += 1
 
     scheme = urlparse(args.seed).scheme or "https"
@@ -208,6 +208,7 @@ def main() -> int:
                 p.tech = "error"
                 p.errors.append(f"classify: {type(exc).__name__}: {exc}")
             print(f"[{prefix or '/'}] tech={p.tech} {p.org or ''}", flush=True)
+            run.prefixes.append(p)
 
             if p.tech == "aura":
                 try:
@@ -250,7 +251,6 @@ def main() -> int:
                 except Exception as exc:  # noqa: BLE001
                     p.errors.append(f"probe: {type(exc).__name__}")
 
-            run.prefixes.append(p)
     except HostNotAllowed as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
