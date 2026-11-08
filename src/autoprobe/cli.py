@@ -17,9 +17,17 @@ import argparse
 import json
 import math
 import sys
+import time
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
+
+from rich.console import Console
+from rich.markup import escape
+from rich.table import Table
+from rich.theme import Theme
+from rich.tree import Tree
 
 from .apex import class_oracle, enumerate_all, probe_reads
 from .aura import defs_from_file, harvest_defs, load_lines, parse_bundles
@@ -32,6 +40,63 @@ from .history import history_samples
 from .objects import (access_paths, counts, fields, files, sample_records,
                       set_debug_mode, site_map)
 from .classify import classify
+
+# One centralized theme: semantic style names defined once, so the colours are
+# not scattered as inline literals across the renderers (and NO_COLOR / a
+# non-TTY still degrades everything in one place).
+THEME = Theme({
+    "label": "bold cyan",      # the left-hand key column / field labels
+    "muted": "dim",            # metadata, secondary detail
+    "heading": "bold",         # section headings
+    "good": "green",           # safe / read / rows present
+    "warn": "yellow",          # needs attention / unknown
+    "bad": "red",              # blocked / write / error
+    "accent": "cyan",          # neutral emphasis (files, counts)
+    "probe": "blue",
+    "rule.line": "dim",
+})
+
+console = Console(highlight=False, theme=THEME)
+err_console = Console(highlight=False, stderr=True, theme=THEME)
+
+TECH_COLOR = {"aura": "magenta", "lwr": "cyan", "vf": "blue",
+              "denied": "yellow", "dead": "red", "non_sf": "dim"}
+SEV_COLOR = {"Critical": "bold red", "High": "red", "Medium": "yellow",
+             "Low": "cyan", "Info": "dim"}
+SEV_ORDER = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3, "Info": 4}
+# Fixed-width uppercase badges: same cell width keeps findings left-aligned,
+# a filled background makes severity pop at a glance.
+SEV_BADGE = {"Critical": "[white on red] CRIT [/]",
+             "High": "[black on bright_red] HIGH [/]",
+             "Medium": "[black on yellow] MED  [/]",
+             "Low": "[black on cyan] LOW  [/]",
+             "Info": "[black on bright_black] INFO [/]"}
+
+
+def _badge(severity: str) -> str:
+    return SEV_BADGE.get(severity, f"[white on grey23] {escape(severity)} [/]")
+
+
+# Raw verdict/classification codes are terse; relabel them in the human summary
+# only. matrix.csv and run.json keep the original codes for machine consumers.
+VERDICT_LABEL = {"n": "with_rows", "0": "empty", "not_in_schema": "absent",
+                 "no_access": "blocked", "error": "error"}
+VERDICT_COLOR = {"n": "green", "0": "dim", "not_in_schema": "yellow",
+                 "no_access": "red", "error": "red"}
+METHOD_COLOR = {"read": "green", "write": "red", "unknown": "yellow"}
+
+
+def _chips(data: dict, labels: dict, colors: dict, order: list,
+           hide_zero: bool = True) -> str:
+    """Render `label count` chips for the given ordered keys."""
+    out = []
+    for k in order:
+        v = data.get(k, 0)
+        if hide_zero and not v:
+            continue
+        col = colors.get(k, "white")
+        out.append(f"[{col}]{labels.get(k, k)}[/] [bold]{v}[/]")
+    return "  ".join(out) if out else "[dim]none[/]"
 
 
 def non_negative_int(value: str) -> int:
@@ -63,6 +128,145 @@ def non_negative_float(value: str) -> float:
     return x
 
 
+def _mode(args) -> str:
+    if args.sid:
+        return "authenticated (sid)"
+    if args.token and args.token != "null":
+        return "authenticated (token)"
+    return "guest"
+
+
+def _prefix_line(p: PrefixInfo) -> str:
+    label = escape(p.prefix or "/")
+    color = TECH_COLOR.get(p.tech, "white")
+    parts = [f"[{color}]●[/] [bold]{label}[/]", f"[{color}]{escape(p.tech)}[/]"]
+    if p.org:
+        parts.append(f"[dim]org={escape(p.org)}[/]")
+    if p.objects:
+        rows = sum(1 for v in p.objects.values() if v.verdict == "n")
+        row_color = "green" if rows else "dim"
+        parts.append(f"objects=[bold]{len(p.objects)}[/]"
+                     f"([{row_color}]{rows} with rows[/])")
+    if p.methods:
+        c = Counter(m.classification for m in p.methods)
+        parts.append(
+            f"methods=[bold]{len(p.methods)}[/]"
+            f"([green]read={c['read']}[/], [red]write={c['write']}[/], "
+            f"[yellow]unknown={c['unknown']}[/])")
+    if p.files:
+        bodies = sum(len(p.files.get(k) or []) for k in (
+            "bodies_saved", "attachment_bodies", "document_bodies"))
+        if bodies:
+            parts.append(f"[cyan]files={bodies}[/]")
+    probes = p.access.get("read_probes") or {}
+    if probes:
+        parts.append(f"[blue]probes={len(probes)}[/]")
+    debug = p.access.get("debug_mode")
+    if debug:
+        dcolor = "red" if debug == "enabled" else "dim"
+        parts.append(f"[{dcolor}]debug={escape(str(debug))}[/]")
+    if p.access.get("login_gate"):
+        parts.append("[yellow]login-gated[/]")
+    if p.errors:
+        parts.append(f"[red]errors={len(p.errors)}[/]")
+    return " ".join(parts)
+
+
+def _print_summary(run: Run, out: Path, gaps: list[str], elapsed: float,
+                   verbose: bool) -> None:
+    techs = Counter(p.tech for p in run.prefixes)
+    verdicts = Counter(v.verdict for p in run.prefixes
+                       for v in p.objects.values())
+    methods = Counter(m.classification for p in run.prefixes
+                      for m in p.methods)
+    sev = Counter(f["severity"] for f in run.findings)
+
+    # A borderless aligned grid: the blank line above it and the bold labels
+    # carry the structure, no box.
+    console.print()
+    grid = Table.grid(padding=(0, 2))
+    grid.add_column(style="label", justify="right", no_wrap=True)
+    grid.add_column(overflow="fold")
+
+    # Reconnaissance facts first (what's there), then the verdict last: the
+    # findings are what the operator came for, so they read as the climax.
+    if techs:
+        grid.add_row("tech", "  ".join(
+            f"[{TECH_COLOR.get(k, 'white')}]{escape(k)}[/] [bold]{v}[/]"
+            for k, v in sorted(techs.items())))
+    grid.add_row("objects", _chips(
+        verdicts, VERDICT_LABEL, VERDICT_COLOR,
+        ["n", "0", "not_in_schema", "no_access", "error"]))
+    grid.add_row("methods", _chips(
+        methods, {"read": "read", "write": "write", "unknown": "unknown"},
+        METHOD_COLOR, ["read", "write", "unknown"]))
+    file_prefixes = sum(
+        1 for p in run.prefixes
+        if any(p.files.get(k) for k in
+               ("bodies_saved", "attachment_bodies", "document_bodies")))
+    if file_prefixes:
+        grid.add_row("files",
+                     f"[accent]{file_prefixes}[/] prefix(es) with bodies")
+    probes = sum(len(p.access.get("read_probes") or {})
+                 for p in run.prefixes)
+    if probes:
+        grid.add_row("probes", f"[probe]{probes}[/] method(s) invoked")
+    if sev:
+        grid.add_row("", "")   # blank spacer before the verdict
+        grid.add_row("findings", "  ".join(
+            f"{_badge(k)}[bold]{v}[/]"
+            for k, v in sorted(sev.items(),
+                               key=lambda kv: SEV_ORDER.get(kv[0], 9))))
+        rules = Counter(f["rule"] for f in run.findings)
+        grid.add_row("rules", "  ".join(
+            f"{escape(r)}=[bold]{c}[/]" for r, c in rules.most_common(8)))
+    console.print(grid)
+    npfx, nfnd = len(run.prefixes), len(run.findings)
+    console.print(f"[muted]{run.requests} requests · "
+                  f"{npfx} prefix{'es' if npfx != 1 else ''} · "
+                  f"{nfnd} finding{'s' if nfnd != 1 else ''} · "
+                  f"{elapsed:.1f}s[/]")
+
+    for p in run.prefixes:
+        if p.errors:
+            console.print(f"  [bad]![/] [bold]{escape(p.key)}[/]: "
+                          + escape("; ".join(p.errors[:3])))
+    if verbose and run.findings:
+        # Group findings under a node per severity (most severe first) so the
+        # eye reads them by risk tier instead of scanning a flat table.
+        multi_prefix = len({f.get("where") for f in run.findings}) > 1
+        ordered = sorted(run.findings,
+                         key=lambda f: SEV_ORDER.get(f.get("severity"), 9))
+        tree = Tree("[heading]findings[/]", guide_style="rule.line")
+        by_sev: dict[str, list[dict]] = {}
+        for f in ordered:
+            by_sev.setdefault(f.get("severity", "Info"), []).append(f)
+        for sev_name in sorted(by_sev, key=lambda s: SEV_ORDER.get(s, 9)):
+            items = by_sev[sev_name]
+            branch = tree.add(f"{_badge(sev_name)} [bold]{len(items)}[/]")
+            for f in items:
+                rule = escape(str(f.get("rule", "")))
+                obj = escape(str(f.get("object", "")))
+                detail = escape(str(f.get("detail", "")))
+                head = f"[bold]{rule}[/]"
+                if obj:
+                    head += f" [muted]·[/] {obj}"
+                if multi_prefix and f.get("where"):
+                    head += f" [muted]@ {escape(str(f['where']))}[/]"
+                node = branch.add(head)
+                if detail:
+                    node.add(f"[muted]{detail}[/]")
+        console.print(tree)
+    if gaps:
+        console.print("[warn]gaps[/]")
+        for g in gaps:
+            console.print(f"  [warn]-[/] {escape(g)}")
+    console.print()
+    console.print(f"[muted]→[/] {escape(str(out))}[muted]/[/]", soft_wrap=True)
+    console.print("  [muted]run.json  matrix.csv  methods.csv  findings.json  "
+                  "map.md  evidence.jsonl[/]")
+
+
 def load_scope(path: str) -> set[str]:
     hosts = set()
     for line in Path(path).read_text(encoding="utf-8").splitlines():
@@ -85,7 +289,7 @@ def load_allow(path: str) -> set[str]:
     return names
 
 
-def main() -> int:
+def _run() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--seed", required=True)
     ap.add_argument("--scope", default="",
@@ -110,6 +314,10 @@ def main() -> int:
     ap.add_argument("--insecure", action="store_true")
     ap.add_argument("--out", default="")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--quiet", action="store_true",
+                    help="suppress progress; print only the final summary")
+    ap.add_argument("--verbose", action="store_true",
+                    help="list findings and per-prefix errors")
     ap.add_argument("--discover", action="store_true")
     ap.add_argument("--no-fields", action="store_true")
     ap.add_argument("--no-files", action="store_true")
@@ -149,8 +357,8 @@ def main() -> int:
     args = ap.parse_args()
 
     if not args.authorized:
-        print("refusing: pass --authorized to confirm you may test this target",
-              file=sys.stderr)
+        err_console.print("[red]refusing:[/] pass --authorized to confirm "
+                          "you may test this target")
         return 2
 
     parsed = urlparse(args.seed)
@@ -158,10 +366,12 @@ def main() -> int:
     scope_host = parsed.hostname or ""
     allow_hosts = load_scope(args.scope) if args.scope else None
     if allow_hosts is not None and scope_host not in allow_hosts:
-        print(f"refusing: {scope_host} not in --scope", file=sys.stderr)
+        err_console.print(f"[red]refusing:[/] {escape(scope_host)} not in "
+                          "--scope")
         return 2
     if args.set_debug_mode and not args.scope:
-        print("refusing: --set-debug-mode requires --scope", file=sys.stderr)
+        err_console.print("[red]refusing:[/] --set-debug-mode requires "
+                          "--scope")
         return 2
 
     stamp = int(datetime.now(timezone.utc).timestamp())
@@ -177,6 +387,14 @@ def main() -> int:
                 timeout=args.timeout, rate=args.rate, budget=args.budget,
                 dry_run=args.dry_run, allow_hosts=allow_hosts,
                 user_agent=args.user_agent, sid=args.sid, token=args.token)
+    if not args.quiet:
+        # One compact line, no box: name · target · mode/limits. The output
+        # directory prints once at the end, not here.
+        console.print(
+            f"[muted]sfdc-autoprobe[/]  [label]seed[/] [bold]{escape(args.seed)}[/]"
+            f"  [muted]{escape(_mode(args))} · budget {args.budget}"
+            f" · {args.rate}/s · {args.timeout}s timeout[/]",
+            soft_wrap=True)
 
     seed_prefix = urlparse(args.seed).path.rstrip("/")
     run = Run(seed=args.seed)
@@ -204,6 +422,13 @@ def main() -> int:
         run.leads += [{"type": "sitemap_page", "url": u} for u in pages[:50]]
     prefixes = prefixes[: args.max_prefixes]
     run.notes.append(f"prefixes: {prefixes}")
+    if not args.quiet and args.discover:
+        shown = prefixes[:20]
+        more = "" if len(prefixes) <= 20 else f" (+{len(prefixes) - 20})"
+        console.print(f"[bold]discovery[/] [bold]{len(found)}[/] prefixes "
+                      f"from {len(pages)} sitemap pages")
+        console.print("          [dim]" + escape("  ".join(shown) + more)
+                      + "[/]")
 
     if args.fast:
         args.no_oracle = True
@@ -217,7 +442,8 @@ def main() -> int:
         try:
             h, pfx, path = spec.rsplit(":", 2)
         except ValueError:
-            print(f"bad --learn {spec!r}, want HOST:PREFIX:PATH", file=sys.stderr)
+            err_console.print(f"[red]bad --learn[/] {escape(repr(spec))}, "
+                              "want HOST:PREFIX:PATH")
             return 2
         h = h.split(":")[0]
         pfx = "/" + pfx.strip("/") if pfx.strip("/") else ""
@@ -242,15 +468,32 @@ def main() -> int:
     types = load_lines(args.types)
     allow = load_allow(args.allow_list)
     if args.probe_read and not allow:
-        print("refusing: --probe-read requires --allow-list", file=sys.stderr)
+        err_console.print("[red]refusing:[/] --probe-read requires "
+                          "--allow-list")
         return 2
 
+    started = time.monotonic()
+    interrupted = False
+    # A live spinner naming the current prefix/phase + request count, so a slow
+    # phase reads as "working" instead of a hang. Auto-disabled when output is
+    # not a TTY (pipes/CI) and under --quiet.
+    status = console.status("", spinner="dots")
+    use_status = not args.quiet and console.is_terminal
+
+    def phase(prefix: str, name: str) -> None:
+        if use_status:
+            status.update(f"[cyan]{escape(prefix or '/')}[/] · {name} "
+                          f"[dim](req {f.requests}/{args.budget})[/]")
+
     try:
-        for prefix in prefixes:
+        if use_status:
+            status.start()
+        for i, prefix in enumerate(prefixes, 1):
             f.bind(seed_host)
             p = PrefixInfo(host=seed_host, prefix=prefix)
             # Keep the partial record even if classify hits the budget cap.
             run.prefixes.append(p)
+            phase(prefix, f"classify [{i}/{len(prefixes)}]")
             try:
                 classify(f, seed_host, prefix, p)
             except BudgetExceeded:
@@ -258,24 +501,27 @@ def main() -> int:
             except Exception as exc:  # noqa: BLE001
                 p.tech = "error"
                 p.errors.append(f"classify: {type(exc).__name__}: {exc}")
-            print(f"[/{prefix.strip('/')}] tech={p.tech} {p.org or ''}",
-                  flush=True)
-
             if p.tech == "aura":
                 try:
+                    phase(prefix, "object map")
                     objects = site_map(f, prefix, p, extra_names=types)
+                    phase(prefix, f"counts ({len(objects)} objects)")
                     counts(f, prefix, objects, p, max_objects=args.max_objects)
+                    phase(prefix, "access paths")
                     access_paths(f, prefix, p,
                                  include_records=not args.counts_only)
                     if args.set_debug_mode:
                         set_debug_mode(f, prefix, p,
                                        args.set_debug_mode == "on")
                     if not args.counts_only:
+                        phase(prefix, "history + samples")
                         history_samples(f, prefix, p)
                         sample_records(f, prefix, p, n=args.samples)
                     if not args.no_fields:
+                        phase(prefix, "field describe")
                         fields(f, prefix, p, max_describe=describe_cap)
                     if not args.no_files:
+                        phase(prefix, "file layer")
                         files(f, prefix, p, force=args.force_files,
                               body=not args.counts_only,
                               bodies=max(0, args.samples))
@@ -291,9 +537,11 @@ def main() -> int:
 
             if p.tech in ("aura", "lwr", "vf"):
                 try:
+                    phase(prefix, "apex descriptors")
                     enumerate_all(f, seed_host, prefix, p,
                                   defs=defs, components=components)
                     if p.methods and not args.no_oracle:
+                        phase(prefix, f"class oracle ({len(p.methods)} methods)")
                         class_oracle(f, prefix, p, max_classes=10)
                 except BudgetExceeded:
                     raise
@@ -302,16 +550,34 @@ def main() -> int:
 
             if args.probe_read and allow:
                 try:
+                    phase(prefix, "read probes")
                     probe_reads(f, seed_host, prefix, p, allow)
                 except Exception as exc:  # noqa: BLE001
                     p.errors.append(f"probe: {type(exc).__name__}")
 
+            if use_status:
+                status.stop()          # print the result line above the spinner
+            if not args.quiet:
+                console.print(_prefix_line(p), soft_wrap=True)
+            if use_status:
+                status.start()
+
     except HostNotAllowed as exc:
-        print(f"refused: {exc}", file=sys.stderr)
+        err_console.print(f"[red]refused:[/] {escape(str(exc))}")
         return 2
     except BudgetExceeded as exc:
-        print(f"stopped: {exc}", file=sys.stderr)
+        err_console.print(f"[yellow]stopped:[/] {escape(str(exc))}")
         run.notes.append(f"budget exhausted: {exc}")
+    except KeyboardInterrupt:
+        # Stop scanning but keep whatever we collected: write the partial
+        # outputs and summary below rather than losing the whole run.
+        interrupted = True
+        run.notes.append("interrupted by user (SIGINT); partial results")
+        err_console.print("\n[yellow]interrupted[/] - writing partial results "
+                          "collected so far")
+    finally:
+        if use_status:
+            status.stop()
 
     run.requests = f.requests
     graph = build_graph(run)
@@ -330,19 +596,31 @@ def main() -> int:
         "findings": len(run.findings), "gaps": gaps, "diff": diff_summary,
     }, indent=2))
 
-    print(f"\nrequests={run.requests} prefixes={len(run.prefixes)} "
-          f"findings={len(run.findings)}")
+    _print_summary(run, out, gaps, time.monotonic() - started, args.verbose)
     if diff_summary:
-        print("diff: " + ", ".join(f"{k}={v}" for k, v in diff_summary.items()))
-    for g in gaps:
-        print(f"GAP {g}")
-    print(f"out={out}")
+        console.print("[bold]diff[/]      " + "  ".join(
+            f"{escape(k)}={v}" for k, v in diff_summary.items()))
+    if interrupted:
+        return 130  # 128 + SIGINT, the conventional Ctrl-C exit code
     return 0 if not gaps else 3
 
 
-if __name__ == "__main__":
+def main() -> int:
+    """Console-script entry point: owns the top-level error/interrupt handling
+    so `uv run sfdc-autoprobe` (which calls this directly, bypassing the
+    `__main__` guard) and `python cli.py` behave identically."""
     try:
-        sys.exit(main())
+        return _run()
+    except KeyboardInterrupt:
+        # A Ctrl-C outside the scan loop (setup, discovery, output writing):
+        # exit quietly with the conventional SIGINT code, no traceback.
+        err_console.print("\n[yellow]aborted[/]")
+        return 130
     except Exception as exc:  # noqa: BLE001
-        print(f"ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
-        sys.exit(1)
+        err_console.print(f"[bold red]ERROR:[/] {type(exc).__name__}: "
+                          f"{escape(str(exc))}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

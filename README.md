@@ -2,7 +2,7 @@
 
 Standalone Salesforce Experience Cloud surface mapper. Unauthenticated by
 default; optional read-only `--sid` / `--token` reuses an existing session.
-Stdlib only.
+Stdlib plus `rich` for CLI output.
 
 ## Scan a domain - the command
 
@@ -40,8 +40,12 @@ sfdc-autoprobe --seed https://host/ --authorized --discover --insecure
 2. capture the **per-site** object map (`getConfigData`/`getCurrentApp`
    `apiNamesToKeyPrefixes` + `supportedEntities`, REST `/sobjects`, all
    `EntityDefinition` pages, `--types FILE`)
-3. count matrix - one verdict per object, never an empty cell
-   (`n` / `0` / `not_in_schema` / `no_access`)
+3. count matrix - one verdict per object, never an empty cell:
+   `n` (guest-readable, has rows), `0` (readable but empty), `not_in_schema`
+   (object absent from this site's schema), `no_access` (exists, guest
+   blocked), `error` (query failed). The terminal summary shows these as
+   `with_rows` / `empty` / `absent` / `blocked` / `error`; `matrix.csv` keeps
+   the raw codes.
 4. describe fields for rows>0 or PII-suggestive names
 5. file layer: `ContentDocument` **and** `ContentVersion`, plus
    `Attachment`/`Document`; inventory of 5, `VersionData` or servlet fallback,
@@ -164,6 +168,8 @@ A saved `auraCmpDef` bundle works the same way with `--bundles capture.js`.
 | `--set-debug-mode on/off` | **WRITE** one User field; requires `--scope`, off by default |
 | `--compare old/matrix.csv` | remediation diff |
 | `--dry-run` | gate without sending |
+| `--quiet` | suppress progress; final summary only |
+| `--verbose` | list findings and per-prefix errors |
 
 ## Output (per run)
 
