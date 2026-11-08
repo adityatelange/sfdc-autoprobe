@@ -195,6 +195,15 @@ def findings(run: Run) -> list[dict]:
             out.append({"rule": "DEBUG_MODE_ENABLED", "severity": "Medium",
                         "where": p.key, "detail": detail})
 
+        selfreg = p.access.get("self_registration") or {}
+        if isinstance(selfreg, dict) and selfreg.get("enabled"):
+            detail = ("guest self-registration is enabled; an unauthenticated "
+                      "visitor can create an account")
+            if selfreg.get("url"):
+                detail += f" ({selfreg['url']})"
+            out.append({"rule": "SELF_REGISTRATION_ENABLED", "severity": "High",
+                        "where": p.key, "detail": detail})
+
         if str(p.access.get("data_api_sobjects", "")).startswith("status=200"):
             out.append({"rule": "DATA_API_OPEN", "severity": "Info",
                         "where": p.key,

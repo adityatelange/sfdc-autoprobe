@@ -252,6 +252,11 @@ def main() -> int:
         checks["document path"] = any(
             (p.get("access") or {}).get("document_download_path")
             for p in run_main["prefixes"])
+        checks["self-reg detected"] = any(
+            ((p.get("access") or {}).get("self_registration") or {})
+            .get("enabled") is True for p in run_main["prefixes"])
+        checks["self-reg finding"] = any(
+            f["rule"] == "SELF_REGISTRATION_ENABLED" for f in findings)
         checks["no gaps"] = json.load((out / "summary.json").open())["gaps"] == []
         checks["discovery"] = any(
             p["key"].endswith("/Beta")

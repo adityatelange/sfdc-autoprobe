@@ -770,6 +770,49 @@ def classic_controllers(f: Fetcher, prefix: str, out: PrefixInfo,
         out.access.setdefault("classic_controllers", {})[label] = result
 
 
+def self_registration(f: Fetcher, prefix: str, out: PrefixInfo) -> None:
+    """Check whether guest self-registration is enabled - read-only.
+
+    Probes `applauncher.LoginFormController` for the two self-registration
+    config getters (same descriptors aura-inspector uses). This reads config
+    only; it never submits a registration.
+    """
+    base = "apex://applauncher.LoginFormController/ACTION$"
+    result: dict = {}
+    try:
+        resp = f.aura(prefix, base + "getIsSelfRegistrationEnabled", {})
+    except (BudgetExceeded, HostNotAllowed):
+        raise
+    except Exception as exc:  # noqa: BLE001
+        out.access["self_registration"] = {"error": type(exc).__name__}
+        return
+
+    body = getattr(resp, "body", "") or ""
+    try:
+        act = ((json.loads(body).get("actions") or [{}])[0]) or {}
+    except Exception:  # noqa: BLE001
+        act = {}
+    state = act.get("state", "")
+    enabled = bool(act.get("returnValue")) if state == "SUCCESS" else None
+    result["state"] = state or "unparsed"
+    result["enabled"] = enabled
+
+    if enabled:
+        try:
+            r2 = f.aura(prefix, base + "getSelfRegistrationUrl", {})
+            b2 = getattr(r2, "body", "") or ""
+            a2 = ((json.loads(b2).get("actions") or [{}])[0]) or {}
+            url = a2.get("returnValue")
+            if isinstance(url, str) and url:
+                result["url"] = short(url, 200)
+        except (BudgetExceeded, HostNotAllowed):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            result["url_error"] = type(exc).__name__
+
+    out.access["self_registration"] = result
+
+
 def document_path(f: Fetcher, prefix: str, out: PrefixInfo) -> None:
     """Discover Generic_DocumentDownloadPathUrl via getPageComponent."""
     descriptor = ("serviceComponent://ui.comm.runtime.components.aura."
@@ -804,6 +847,7 @@ def access_paths(f: Fetcher, prefix: str, out: PrefixInfo,
         out.access["guest_user"] = type(exc).__name__
 
     debug_mode(f, prefix, out)
+    self_registration(f, prefix, out)
     apex_rest(f, prefix, out)
     classic_controllers(f, prefix, out, include_records=include_records)
     document_path(f, prefix, out)

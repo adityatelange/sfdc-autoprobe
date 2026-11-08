@@ -175,6 +175,16 @@ class H(BaseHTTPRequestHandler):
                 {"actions": [{"id": "1;a", "state": "SUCCESS",
                               "returnValue": {"ok": True}}]}))
 
+        if desc.endswith("getIsSelfRegistrationEnabled"):
+            return self._send(200, json.dumps(
+                {"actions": [{"id": "1;a", "state": "SUCCESS",
+                              "returnValue": True}]}))
+
+        if desc.endswith("getSelfRegistrationUrl"):
+            return self._send(200, json.dumps(
+                {"actions": [{"id": "1;a", "state": "SUCCESS",
+                              "returnValue": "/Alpha/s/login/SelfRegister"}]}))
+
         if desc.endswith("getObjectInfo"):
             obj = params.get("objectApiName", "X")
             return self._send(200, json.dumps(
