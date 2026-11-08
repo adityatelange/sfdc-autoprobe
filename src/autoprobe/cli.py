@@ -291,70 +291,112 @@ def load_allow(path: str) -> set[str]:
 
 
 def _run() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--seed", required=True)
-    ap.add_argument("--scope", default="",
-                    help="file of allowed hostnames (optional but recommended)")
-    ap.add_argument("--authorized", action="store_true",
-                    help="acknowledge you are authorised to test the target")
-    ap.add_argument("--depth", type=non_negative_int, default=1)
-    ap.add_argument("--max-prefixes", type=positive_int, default=10)
-    ap.add_argument("--max-objects", type=non_negative_int, default=60)
-    ap.add_argument("--budget", type=positive_int, default=500)
-    ap.add_argument("--rate", type=non_negative_float, default=5.0,
-                    help="requests/second; 0 disables throttling")
-    ap.add_argument("--timeout", type=positive_int, default=20)
-    ap.add_argument("--proxy", default=None)
-    ap.add_argument("--user-agent", default="sfdc-autoprobe/1.0",
-                    help="HTTP User-Agent (default: sfdc-autoprobe/1.0)")
-    ap.add_argument("--sid", default="",
-                    help="SID cookie value for an authenticated read-only run")
-    ap.add_argument("--token", default="null",
-                    help="Aura token for an authenticated Aura run "
-                         "(default: null)")
-    ap.add_argument("--insecure", action="store_true")
-    ap.add_argument("--out", default="")
-    ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--quiet", action="store_true",
-                    help="suppress progress; print only the final summary")
-    ap.add_argument("--verbose", action="store_true",
-                    help="list findings and per-prefix errors")
-    ap.add_argument("--discover", action="store_true")
-    ap.add_argument("--no-fields", action="store_true")
-    ap.add_argument("--no-files", action="store_true")
-    ap.add_argument("--samples", type=non_negative_int, default=5,
-                    help="records/bodies saved per accessible object (default 5)")
-    ap.add_argument("--counts-only", action="store_true",
-                    help="no record data at all: no history rows, no file body")
-    ap.add_argument("--force-files", action="store_true",
-                    help="query ContentVersion/VersionData even when the count is 0")
-    ap.add_argument("--no-oracle", action="store_true",
-                    help="skip the class-existence oracle (fewer requests)")
-    ap.add_argument("--fast", action="store_true",
-                    help="preset: no oracle, 3 describes, 20 objects")
-    ap.add_argument("--defs", default="",
-                    help="file of auraCmpDef def ids (captured from a browser)")
-    ap.add_argument("--components", default="",
-                    help="file of component names to resolve via getComponent")
-    ap.add_argument("--types", default="",
-                    help="file of extra object API names, one per line")
-    ap.add_argument("--defs-from", default="",
-                    help="HAR/HTML/JS file to harvest _def ids from")
-    ap.add_argument("--bundles", default="",
-                    help="saved auraCmpDef bundle (file or dir) to parse offline")
-    ap.add_argument("--state", default=str(DEFAULT_STATE),
-                    help="per-site capture registry (default ~/.local/state/...)")
-    ap.add_argument("--no-state", action="store_true",
-                    help="ignore the capture registry")
-    ap.add_argument("--learn", action="append", default=[],
-                    metavar="HOST:PREFIX:PATH",
-                    help="seed the registry from a captured bundle")
-    ap.add_argument("--probe-read", action="store_true")
-    ap.add_argument("--allow-list", default="")
-    ap.add_argument("--set-debug-mode", choices=("on", "off"), default=None,
-                    help="WRITE: set the guest user's Lightning debug-mode "
-                         "preference (requires --scope; off by default)")
-    ap.add_argument("--compare", default="")
+    ap = argparse.ArgumentParser(
+        prog="sfdc-autoprobe",
+        description="Standalone, unauthenticated Salesforce Experience Cloud "
+                    "surface mapper. Read-only by default.",
+        epilog="examples:\n"
+               "  sfdc-autoprobe --seed https://host/ --authorized --discover\n"
+               "  sfdc-autoprobe --seed https://host/p --authorized --fast\n"
+               "  sfdc-autoprobe --seed https://host/p --authorized "
+               "--probe-read --allow-list reads.txt\n"
+               "\noutput: a run-<host>_<epoch>/ dir with report.html, run.json,"
+               " matrix.csv, findings.json and more.",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+
+    g = ap.add_argument_group("target")
+    g.add_argument("--seed", required=True, metavar="URL",
+                   help="start host/prefix to scan (root is fine)")
+    g.add_argument("--authorized", action="store_true",
+                   help="required: acknowledge you may test this target")
+    g.add_argument("--scope", default="", metavar="FILE",
+                   help="file of allowed hostnames; seed must be in it")
+
+    g = ap.add_argument_group("discovery")
+    g.add_argument("--discover", action="store_true",
+                   help="walk robots/sitemaps/routes to find more prefixes")
+    g.add_argument("--depth", type=non_negative_int, default=1, metavar="N",
+                   help="sitemap recursion depth (default 1)")
+    g.add_argument("--max-prefixes", type=positive_int, default=10, metavar="N",
+                   help="hard cap on prefixes scanned (default 10)")
+
+    g = ap.add_argument_group("scope & depth of collection")
+    g.add_argument("--max-objects", type=non_negative_int, default=60,
+                   metavar="N", help="max objects per prefix (default 60)")
+    g.add_argument("--samples", type=non_negative_int, default=5, metavar="N",
+                   help="records/bodies saved per object (default 5)")
+    g.add_argument("--fast", action="store_true",
+                   help="preset: no oracle, 3 describes, 20 objects")
+    g.add_argument("--counts-only", action="store_true",
+                   help="no record data: no history rows, no file bodies")
+    g.add_argument("--force-files", action="store_true",
+                   help="query ContentVersion/VersionData even at count 0")
+    g.add_argument("--no-fields", action="store_true",
+                   help="skip the field-describe layer")
+    g.add_argument("--no-files", action="store_true",
+                   help="skip the file layer")
+    g.add_argument("--no-oracle", action="store_true",
+                   help="skip the class-existence oracle (fewer requests)")
+    g.add_argument("--types", default="", metavar="FILE",
+                   help="file of extra object API names, one per line")
+
+    g = ap.add_argument_group("budget & transport")
+    g.add_argument("--budget", type=positive_int, default=500, metavar="N",
+                   help="hard request budget (default 500)")
+    g.add_argument("--rate", type=non_negative_float, default=5.0, metavar="R",
+                   help="requests/second; 0 disables throttling (default 5)")
+    g.add_argument("--timeout", type=positive_int, default=20, metavar="S",
+                   help="per-request socket timeout, seconds (default 20)")
+    g.add_argument("--proxy", default=None, metavar="URL",
+                   help="HTTP proxy, e.g. http://127.0.0.1:8080 (Burp)")
+    g.add_argument("--insecure", action="store_true",
+                   help="do not verify the TLS certificate chain")
+    g.add_argument("--user-agent", default="sfdc-autoprobe/1.0", metavar="UA",
+                   help="HTTP User-Agent (default: sfdc-autoprobe/1.0)")
+
+    g = ap.add_argument_group("authentication (optional)")
+    g.add_argument("--sid", default="", metavar="SID",
+                   help="SID cookie value for an authenticated read-only run")
+    g.add_argument("--token", default="null", metavar="TOKEN",
+                   help="Aura token for an authenticated Aura run")
+
+    g = ap.add_argument_group("aura component definitions")
+    g.add_argument("--defs", default="", metavar="FILE",
+                   help="file of auraCmpDef def ids (captured from a browser)")
+    g.add_argument("--defs-from", default="", metavar="FILE",
+                   help="HAR/HTML/JS file to harvest _def ids from")
+    g.add_argument("--bundles", default="", metavar="FILE|DIR",
+                   help="saved auraCmpDef bundle to parse offline")
+    g.add_argument("--components", default="", metavar="FILE",
+                   help="component names to resolve via getComponent")
+    g.add_argument("--state", default=str(DEFAULT_STATE), metavar="FILE",
+                   help="per-site capture registry (default ~/.local/state/...)")
+    g.add_argument("--no-state", action="store_true",
+                   help="ignore the capture registry")
+    g.add_argument("--learn", action="append", default=[],
+                   metavar="HOST:PREFIX:PATH",
+                   help="seed the registry from a captured bundle")
+
+    g = ap.add_argument_group("active probing (opt-in)")
+    g.add_argument("--probe-read", action="store_true",
+                   help="invoke read-classified Apex methods (needs --allow-list)")
+    g.add_argument("--allow-list", default="", metavar="FILE",
+                   help="method names probe-read may invoke, one per line")
+    g.add_argument("--set-debug-mode", choices=("on", "off"), default=None,
+                   help="WRITE: set guest Lightning debug mode (requires --scope)")
+
+    g = ap.add_argument_group("output")
+    g.add_argument("--out", default="", metavar="NAME",
+                   help="output dir prefix (default run-<host>_<epoch>)")
+    g.add_argument("--compare", default="", metavar="matrix.csv",
+                   help="baseline matrix.csv for a remediation diff")
+    g.add_argument("--quiet", action="store_true",
+                   help="suppress progress; print only the final summary")
+    g.add_argument("--verbose", action="store_true",
+                   help="list findings and per-prefix errors")
+    g.add_argument("--dry-run", action="store_true",
+                   help="gate requests without sending them")
+
     args = ap.parse_args()
 
     if not args.authorized:
