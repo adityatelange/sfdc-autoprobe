@@ -214,6 +214,14 @@ def _name_tokens(name: str) -> list[str]:
     return [t.lower() for t in _TOKEN_SPLIT_RE.split(spaced) if t]
 
 
+def split_apex_class(cls: str) -> tuple[str, str]:
+    """Split `pkg.MyController` into `("pkg", "MyController")`."""
+    if "." in cls:
+        namespace, _, name = cls.partition(".")
+        return namespace, name
+    return "", cls
+
+
 def classify_method(name: str) -> str:
     """Classify an Apex method name as `read` / `write` / `unknown`.
 

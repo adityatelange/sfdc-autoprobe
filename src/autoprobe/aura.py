@@ -23,11 +23,21 @@ from pathlib import Path
 
 from .client import Fetcher, MethodInfo, PrefixInfo, classify_method, short
 
-APEX_ACTION_RE = re.compile(r"apex://([A-Za-z][A-Za-z0-9_]{1,60})/ACTION\$([A-Za-z0-9_]+)")
-LWR_APEX_RE = re.compile(r"@salesforce/apex/([A-Za-z][A-Za-z0-9_]{1,60})\.([A-Za-z0-9_]+)")
-APEX_CLASS_RE = re.compile(r'apex://([A-Za-z][A-Za-z0-9_]{1,60})(?![A-Za-z0-9_/:"])')
+CLASS_PART = r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)?"
+APEX_ACTION_RE = re.compile(
+    rf"apex://({CLASS_PART})/ACTION\$([A-Za-z0-9_]+)")
+LWR_APEX_RE = re.compile(
+    rf"@salesforce/apex/({CLASS_PART})\.([A-Za-z0-9_]+)")
+APEX_CLASS_RE = re.compile(
+    rf'apex://({CLASS_PART})(?![A-Za-z0-9_/:".])')
 BASE_URI_RE = re.compile(r'"auraCmpDefBaseURI"\s*:\s*"([^"]+)"')
 DEF_RE = re.compile(r'(?:sitelayout|markup|component)://[A-Za-z0-9_./-]{4,160}')
+SUCCESS_RE = re.compile(r'"state"\s*:\s*"SUCCESS"')
+
+
+def is_success(body: str) -> bool:
+    """True for an Aura action success, tolerating JSON whitespace."""
+    return bool(SUCCESS_RE.search(body or ""))
 
 
 def base_uri(f: Fetcher, host: str, prefix: str) -> str:
@@ -183,7 +193,7 @@ def from_components(f: Fetcher, host: str, prefix: str, out: PrefixInfo,
             out.errors.append(f"component {full}: {type(exc).__name__}")
             continue
         body = getattr(resp, "body", "") or ""
-        if '"state":"SUCCESS"' not in body:
+        if not is_success(body):
             out.access.setdefault("component_misses", []).append(short(full, 60))
             continue
         methods = parse(body, source="component")
@@ -218,23 +228,30 @@ def acquire_via_pageloader(f: Fetcher, host: str, prefix: str,
     if routes:
         out.access["routes"] = sorted(routes)[:20]
         out.access["route_meta"] = {
-            p: {k: v.get(k) for k in ("dev_name", "view_uuid", "event",
-                                      "is_public", "themeLayoutType")}
+            p: {k: v.get(k) for k in ("dev_name", "id", "view_uuid",
+                                      "view_uddid", "event", "is_public",
+                                      "themeLayoutType")}
             for p, v in list(routes.items())[:20]}
     for path, meta in list(routes.items())[:max_routes]:
-        view_id = meta.get("view_uuid")
-        if not view_id:
+        view_uuid = meta.get("view_uuid")
+        route_id = meta.get("id")
+        if not view_uuid or not route_id:
             continue
+        # Route shape per public research: `viewId` is the route record id;
+        # `params.viewid` is the view UUID. Omitting hasAttrVaringCmps /
+        # priority makes pageLoader answer with an internal error.
         attrs = {
-            "viewId": view_id,
+            "viewId": route_id,
             "routeType": meta.get("event") or "home",
             "themeLayoutType": meta.get("themeLayoutType") or "Inner",
-            "params": {"viewid": view_id,
+            "params": {"viewid": view_uuid,
                        "view_uddid": meta.get("view_uddid", ""),
                        "entity_name": "", "audience_name": "",
                        "picasso_id": "", "routeId": ""},
+            "hasAttrVaringCmps": False,
             "pageLoadType": "STANDARD_PAGE_CONTENT",
             "includeLayout": True,
+            "priority": "0",
         }
         try:
             resp = f.aura(prefix,
@@ -244,7 +261,7 @@ def acquire_via_pageloader(f: Fetcher, host: str, prefix: str,
         except Exception:  # noqa: BLE001
             continue
         body = getattr(resp, "body", "") or ""
-        if '"state":"SUCCESS"' not in body:
+        if not is_success(body):
             out.access.setdefault("pageloader_errors", []).append(
                 f"{path}: {short(body, 80)}")
             continue

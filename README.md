@@ -41,16 +41,21 @@ sfdc-autoprobe --seed https://host/ --authorized --discover --insecure
 5. file layer: `ContentDocument` **and** `ContentVersion`, inventory of 5,
    `VersionData` of the smallest, magic-byte classification
 6. history rows with `OldvalString` / `NewvalString`
-7. access paths: guest identity, list views, self-registration, LWR bridge,
-   LWR data, apexrest, `/apex/`
+7. access paths: guest identity, guest debug-mode flag, list views,
+   self-registration, LWR bridge, LWR data, apexrest, `/apex/`
 8. Apex descriptors: LWR view bundles automatically; Aura via route table,
    pageLoader, captured defs (see below)
 9. class-existence oracle on every discovered class - **never executes a method**
-10. optional: read-only probes with `--probe-read` + `--allow-list` (LWR only)
+10. optional: read-only probes with `--probe-read` + `--allow-list` (Aura and
+    LWR)
+
+Managed-package class names (`apex://ns.Class/ACTION$m`,
+`@salesforce/apex/ns.Class.m`) are preserved and split into
+`namespace`/`classname` when probed.
 
 Visualforce prefixes are classified but descriptor enumeration is not
 implemented: they carry `methods_unimplemented` in `run.json` instead of a
-silent `methods=0`. `--probe-read` on a non-LWR prefix records `probe_skipped`.
+silent `methods=0`. `--probe-read` on a VF/other prefix records `probe_skipped`.
 
 ## Data handling - no bulk dump
 
@@ -87,19 +92,21 @@ Three facts, verified on the live sites:
 
 1. **The route table is reachable.** `siteforce:routerInitializer` returns 13
    routes with `view_uuid`, `event`, `themeLayoutType`, `is_public`.
-2. **`pageLoader` is refused headlessly.** Calling
-   `markup://siteforce:pageLoader` with those route attributes returns
-   `state:ERROR` / *"An internal server error has occurred"*. No page component
-   definition is returned.
+2. **`pageLoader` was refused with the original attribute shape.** The request
+   has since been corrected against public research: `viewId` is the route
+   `id` (not `view_uuid`), `params.viewid` is the view UUID, and
+   `hasAttrVaringCmps:false` plus `priority:"0"` are required (with
+   `aura.context.uad:false`). The tool now sends that shape automatically.
 3. **The page def id is browser-issued.** The site only serves
    `auraCmpDef` for `sitelayout://siteforce-generatedpage-<uuid>.c<N>`, and the
    `<N>` is minted at render time. 80 combinations (`<uuid>.c1…c60` across both
    route UUIDs) plus 4 descriptor variants all returned
    `componentDefLoaderError`.
 
-Consequence: **LWR is fully automatic; Aura needs one capture per view.** Without
-it an Aura prefix reports only 3 framework references. With it, the same run
-reports 55-66 methods and oracle verdicts.
+Consequence: **LWR is fully automatic; a captured Aura def remains the
+guaranteed path.** Without one an Aura prefix may report only 3 framework
+references; with one the same run reports the real surface. If the corrected
+`pageLoader` shape succeeds on a site, no capture is needed there.
 
 Capture once (browser → DevTools → Network → save HAR on the page load), then:
 
@@ -135,7 +142,8 @@ A saved `auraCmpDef` bundle works the same way with `--bundles capture.js`.
 | `--bundles FILE\|DIR` | parse saved auraCmpDef bundles offline |
 | `--components FILE` | component names for `getComponent` |
 | `--state FILE` / `--learn HOST:/PREFIX:PATH` / `--no-state` | per-site capture registry |
-| `--probe-read --allow-list F` | invoke only allow-listed read methods with `{}` (LWR only) |
+| `--probe-read --allow-list F` | invoke only allow-listed read methods with `{}` (Aura/LWR) |
+| `--set-debug-mode on/off` | **WRITE** one User field; requires `--scope`, off by default |
 | `--compare old/matrix.csv` | remediation diff |
 | `--dry-run` | gate without sending |
 
@@ -159,19 +167,34 @@ Exit codes: `0` complete, `2` refused (no `--authorized`, scope mismatch,
 
 ## Safety model
 
-- Read-only. No writes, deletes, OTP triggers.
+- Read-only by default. The sole opt-in write is `--set-debug-mode on/off`
+  (one `User.UserPreferencesUserDebugModePref` field, requires `--scope`);
+  no other writes, deletes, or OTP triggers.
 - Method names classified `read` / `write` / `unknown`; the deny list always wins.
   Only `read` **and** allow-listed names are ever invoked, with `{}`.
 - Class existence is tested with a non-existent method name - an oracle, not an
   execution.
 - One file body per site, ≤1 MB, magic-byte classification.
+- Debug mode is read by default (`DEBUG_MODE_ENABLED` if already on). The
+  opt-in `--set-debug-mode on/off` flag calls `RecordUiController.updateRecord`
+  for that single field and requires `--scope`; it is never automatic.
 - Every finding comes from recorded data.
+
+The only write is explicit and scoped:
+
+```bash
+sfdc-autoprobe --seed https://host/prefix --authorized \
+  --scope hosts.txt --set-debug-mode on
+```
+
+Use `--set-debug-mode off` to restore it. Without `--scope` the tool refuses
+with exit `2` before sending anything.
 
 ## Tests
 
 ```bash
-uv run python tests/test_smoke.py      # 18 checks, local mock, no external traffic
-uv run python tests/test_units.py      # 51 checks, no network
+uv run python tests/test_smoke.py      # 27 checks, local mock, no external traffic
+uv run python tests/test_units.py      # 82 checks, no network
 ```
 
 ## Layout
@@ -195,8 +218,8 @@ autoprobe/                 the scanner (this package)
 │   └── state.py           per-site capture registry
 └── tests/
     ├── mock_server.py     local Experience Cloud mock
-    ├── test_smoke.py      18 end-to-end checks, no external traffic
-    └── test_units.py      51 unit checks, no network
+    ├── test_smoke.py      27 end-to-end checks, no external traffic
+    └── test_units.py      82 unit checks, no network
 ├── legacy/                    older one-off scripts, not part of the package
 └── bin/                       shared venv (python, uv tooling)
 ```

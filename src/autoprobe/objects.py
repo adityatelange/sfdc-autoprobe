@@ -6,7 +6,8 @@ import json
 import json
 import re
 
-from .client import Fetcher, PrefixInfo, Verdict, short
+from .client import (BudgetExceeded, Fetcher, HostNotAllowed, PrefixInfo,
+                     Verdict, short)
 from .classify import CONFIG_DESC, parse_aura
 
 STANDARD_OBJECTS = [
@@ -377,6 +378,97 @@ def _records(f: Fetcher, prefix: str, obj: str, take: int,
     return recs, bad
 
 
+def debug_mode(f: Fetcher, prefix: str, out: PrefixInfo) -> None:
+    """Read (never enable) the guest user's Lightning debug-mode preference.
+
+    The public technique for turning debug mode on is a RecordUiController
+    updateRecord write; this tool only reads the existing flag, because a
+    guest with debug mode enabled can leak stack traces and source extracts.
+    """
+    uid = out.access.get("guest_user")
+    if isinstance(uid, list):
+        uid = uid[0] if uid else ""
+    if not isinstance(uid, str) or not uid.startswith("005"):
+        out.access["debug_mode"] = "no_guest_id"
+        return
+    q = ('query q { uiapi { query { User(first:1, where: { Id: { eq: "%s" } }) '
+         '{ edges { node { UserPreferencesUserDebugModePref { value } } } } } '
+         '} }' % uid)
+    try:
+        value = f.gql(prefix, q)
+    except Exception as exc:  # noqa: BLE001
+        out.access["debug_mode"] = type(exc).__name__
+        return
+    node = ((((value or {}).get("data") or {}).get("uiapi") or {})
+            .get("query") or {}).get("User") or {}
+    edge = (node.get("edges") or [{}])[0].get("node") or {}
+    pref = (edge.get("UserPreferencesUserDebugModePref") or {}).get("value")
+    if isinstance(pref, bool):
+        out.access["debug_mode"] = "enabled" if pref else "disabled"
+    else:
+        out.access["debug_mode"] = "unknown"
+
+
+def set_debug_mode(f: Fetcher, prefix: str, out: PrefixInfo,
+                   enabled: bool) -> None:
+    """Gated write: set ONLY the guest's UserPreferencesUserDebugModePref.
+
+    This is the one write in the tool. It is never automatic, requires
+    --scope, targets only the guest user resolved from the site, and changes
+    a single User field. `off` exists so an operator can restore the setting.
+    """
+    if out.tech != "aura":
+        out.access["debug_mode_write"] = f"skipped: tech={out.tech}"
+        return
+    uid = out.access.get("guest_user")
+    if isinstance(uid, list):
+        uid = uid[0] if uid else ""
+    if not isinstance(uid, str) or not uid.startswith("005"):
+        out.access["debug_mode_write"] = "skipped: no guest user id"
+        return
+    want = "enabled" if enabled else "disabled"
+    if out.access.get("debug_mode") == want:
+        out.access["debug_mode_write"] = f"skipped: already {want}"
+        return
+
+    params = {
+        "apiName": "User",
+        "recordId": uid,
+        "recordInput": {"fields": {
+            "UserPreferencesUserDebugModePref": bool(enabled)}},
+    }
+    try:
+        resp = f.aura(prefix, "aura://RecordUiController/ACTION$updateRecord",
+                      params)
+    except (BudgetExceeded, HostNotAllowed):
+        raise
+    except Exception as exc:  # noqa: BLE001
+        out.access["debug_mode_write"] = {
+            "requested": want, "result": type(exc).__name__}
+        return
+
+    body = getattr(resp, "body", "") or ""
+    result: dict = {"requested": want,
+                    "status": getattr(resp, "status", 0)}
+    try:
+        payload = json.loads(body)
+        act = (payload.get("actions") or [{}])[0]
+        if isinstance(act, dict):
+            result["state"] = act.get("state")
+            errs = act.get("error") or []
+            if isinstance(errs, list) and errs and isinstance(errs[0], dict):
+                result["error"] = str(errs[0].get("message", ""))[:200]
+                result["result"] = "error"
+            elif act.get("state") == "SUCCESS":
+                result["result"] = want
+                out.access["debug_mode"] = want
+            else:
+                result["result"] = "unknown"
+    except Exception:  # noqa: BLE001
+        result["result"] = "unparsed"
+    out.access["debug_mode_write"] = result
+
+
 def access_paths(f: Fetcher, prefix: str, out: PrefixInfo) -> None:
     """Guest identity, list views, self-registration."""
     try:
@@ -388,6 +480,8 @@ def access_paths(f: Fetcher, prefix: str, out: PrefixInfo) -> None:
         out.access["guest_user"] = ids[:1] or ("ok" if "returnValue" in body else "none")
     except Exception as exc:  # noqa: BLE001
         out.access["guest_user"] = type(exc).__name__
+
+    debug_mode(f, prefix, out)
 
     objs = [o for o, v in out.objects.items() if (v.count or 0) > 0][:3]
     for obj in objs:

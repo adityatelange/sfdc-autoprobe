@@ -182,6 +182,15 @@ def findings(run: Run) -> list[dict]:
                                           f"{c}={oracle[c]}"
                                           for c in unknown[:12])})
 
+        if p.access.get("debug_mode") == "enabled":
+            detail = ("guest user has Lightning debug mode enabled; error "
+                      "responses may leak stack traces/code")
+            write = p.access.get("debug_mode_write") or {}
+            if isinstance(write, dict) and write.get("result") == "enabled":
+                detail += " (enabled by this run via --set-debug-mode)"
+            out.append({"rule": "DEBUG_MODE_ENABLED", "severity": "Medium",
+                        "where": p.key, "detail": detail})
+
         if p.tech == "lwr" and p.access.get("lwr_bridge") == "live":
             out.append({"rule": "LWR_BRIDGE", "severity": "Info",
                         "where": p.key,

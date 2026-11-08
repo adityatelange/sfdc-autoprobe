@@ -7,8 +7,9 @@ Stdlib only.
       --seed https://host/prefix --authorized \
       [--scope "h1,h2"] [--proxy http://127.0.0.1:8080] --insecure
 
-Read-only. Apex methods are never invoked unless `--probe-read` AND
-`--allow-list` are supplied.
+Read-only by default. Apex methods are never invoked unless `--probe-read`
+AND `--allow-list` are supplied. The only write is `--set-debug-mode`, which
+requires `--scope` and is off by default.
 """
 from __future__ import annotations
 
@@ -28,8 +29,8 @@ from .discovery import bootstrap_routes, from_page, from_sitemaps
 from .outputs import (build_graph, compare, completeness, findings,
                     load_baseline, write_diff, write_outputs)
 from .history import history_samples
-from .objects import (access_paths, counts, fields, files,
-                      sample_records, site_map)
+from .objects import (access_paths, counts, fields, files, sample_records,
+                      set_debug_mode, site_map)
 from .classify import classify
 
 
@@ -132,6 +133,9 @@ def main() -> int:
                     help="seed the registry from a captured bundle")
     ap.add_argument("--probe-read", action="store_true")
     ap.add_argument("--allow-list", default="")
+    ap.add_argument("--set-debug-mode", choices=("on", "off"), default=None,
+                    help="WRITE: set the guest user's Lightning debug-mode "
+                         "preference (requires --scope; off by default)")
     ap.add_argument("--compare", default="")
     args = ap.parse_args()
 
@@ -146,6 +150,9 @@ def main() -> int:
     allow_hosts = load_scope(args.scope) if args.scope else None
     if allow_hosts is not None and scope_host not in allow_hosts:
         print(f"refusing: {scope_host} not in --scope", file=sys.stderr)
+        return 2
+    if args.set_debug_mode and not args.scope:
+        print("refusing: --set-debug-mode requires --scope", file=sys.stderr)
         return 2
 
     stamp = int(datetime.now(timezone.utc).timestamp())
@@ -246,6 +253,9 @@ def main() -> int:
                     objects = site_map(f, prefix, p)
                     counts(f, prefix, objects, p, max_objects=args.max_objects)
                     access_paths(f, prefix, p)
+                    if args.set_debug_mode:
+                        set_debug_mode(f, prefix, p,
+                                       args.set_debug_mode == "on")
                     if not args.counts_only:
                         history_samples(f, prefix, p)
                         sample_records(f, prefix, p, n=args.samples)

@@ -60,7 +60,8 @@ class H(BaseHTTPRequestHandler):
             return self._send(200,
                 'Aura.componentDefs=[{"descriptor":"markup://c:MockCmp",'
                 '"ac":[{"n":"doThing","descriptor":"apex://MockWriteController/ACTION$saveThing"},'
-                '{"n":"getThing","descriptor":"apex://MockReadController/ACTION$getThing"}]}];'
+                '{"n":"getThing","descriptor":"apex://MockReadController/ACTION$getThing"},'
+                '{"n":"getPkgThing","descriptor":"apex://pkg.MockPkgController/ACTION$getPkgThing"}]}];'
                 'var m=["@salesforce/apex/MockReadController.getThing"];',
                 "application/javascript")
         if "/webruntime/view/" in p:
@@ -96,9 +97,11 @@ class H(BaseHTTPRequestHandler):
             except Exception:  # noqa: BLE001
                 payload = {}
             getattr(self.server, "probes", []).append({
+                "namespace": payload.get("namespace"),
                 "class": payload.get("classname"),
                 "method": payload.get("method"),
                 "params": payload.get("params"),
+                "transport": "lwr",
             })
             return self._send(200, json.dumps(
                 {"returnValue": {"ok": True,
@@ -128,6 +131,12 @@ class H(BaseHTTPRequestHandler):
                 {"actions": [{"id": "1;a", "state": "SUCCESS",
                               "returnValue": rv}]}))
 
+        if desc.endswith("getProfileMenuResponse"):
+            return self._send(200, json.dumps(
+                {"actions": [{"id": "1;a", "state": "SUCCESS",
+                              "returnValue": {"user": {
+                                  "id": "005000000000001"}}}]}))
+
         if desc.endswith("getCurrentApp"):
             return self._send(200, json.dumps(
                 {"actions": [{"id": "1;a", "state": "SUCCESS",
@@ -141,8 +150,40 @@ class H(BaseHTTPRequestHandler):
                                   {"apiName": "Id"},
                                   {"apiName": "Name"},
                                   {"apiName": f"{obj}_Field__c"}]}}]}))
+        if desc.endswith("RecordUiController/ACTION$updateRecord"):
+            getattr(self.server, "writes", []).append({"params": params})
+            return self._send(200, json.dumps(
+                {"actions": [{"id": "1;a", "state": "SUCCESS",
+                              "returnValue": {"id": params.get("recordId")}}]}))
+
+        if desc.endswith("ApexActionController/ACTION$execute"):
+            getattr(self.server, "probes", []).append({
+                "namespace": params.get("namespace"),
+                "class": params.get("classname"),
+                "method": params.get("method"),
+                "params": params.get("params"),
+                "transport": "aura",
+            })
+            if params.get("method") == "autoprobe_probe_no_such_method":
+                return self._send(200, json.dumps(
+                    {"actions": [{"id": "1;a", "state": "ERROR",
+                                  "message": "No apex action available for "
+                                             f"{params.get('classname')}"}]}))
+            return self._send(200, json.dumps(
+                {"actions": [{"id": "1;a", "state": "SUCCESS",
+                              "returnValue": {"ok": True,
+                                              "method": params.get("method")}}]}))
+
         if desc.endswith("executeGraphQL"):
             q = params.get("query") or (params.get("queryInput") or {}).get("query", "")
+            if "UserPreferencesUserDebugModePref" in q:
+                value = getattr(self.server, "debug_mode_value", True)
+                rv = {"data": {"uiapi": {"query": {"User": {"edges": [
+                    {"node": {"UserPreferencesUserDebugModePref":
+                              {"value": value}}}]}}}}, "errors": []}
+                return self._send(200, json.dumps(
+                    {"actions": [{"id": "1;a", "state": "SUCCESS",
+                                  "returnValue": rv}]}))
             names = re.findall(r"([A-Za-z][A-Za-z0-9_]*)\s*\(\s*first:1", q)
             block = {}
             errors = []
@@ -180,6 +221,8 @@ def make_server(port: int = 0) -> ThreadingHTTPServer:
     """Bind a mock server; port 0 picks a free port."""
     srv = ThreadingHTTPServer(("127.0.0.1", port), H)
     srv.probes = []  # type: ignore[attr-defined]
+    srv.writes = []  # type: ignore[attr-defined]
+    srv.debug_mode_value = True  # type: ignore[attr-defined]
     return srv
 
 

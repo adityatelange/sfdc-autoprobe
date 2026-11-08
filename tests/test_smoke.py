@@ -48,7 +48,7 @@ def main() -> int:
         defs = Path(td) / "defs.txt"
         defs.write_text("sitelayout://siteforce-generatedpage-mock.c1\n")
         rc = run(f"http://127.0.0.1:{port}/Alpha", out, "--discover",
-                 "--defs", str(defs))
+                 "--defs", str(defs), "--budget", "120")
         out = run_dir(out)
         print("exit", rc, "out", out.name)
 
@@ -115,6 +115,36 @@ def main() -> int:
         checks["lwr classified"] = rc4 == 0 and any(
             p["tech"] == "lwr" for p in run4["prefixes"])
 
+        # Aura parity: same gate, ApexActionController transport
+        srv.probes = []
+        allow_aura = Path(td) / "allow-aura.txt"
+        allow_aura.write_text("MockReadController.getThing\n"
+                              "MockWriteController.saveThing\n"
+                              "MockPkgController.getPkgThing\n",
+                              encoding="utf-8")
+        out7 = Path(td) / "run-probe-aura"
+        rc7 = run(f"http://127.0.0.1:{port}/Alpha", out7,
+                  "--defs", str(defs), "--no-oracle",
+                  "--probe-read", "--allow-list", str(allow_aura),
+                  "--budget", "120")
+        out7 = run_dir(out7)
+        aura_probes = [p for p in srv.probes if p.get("transport") == "aura"]
+        checks["aura probe invoked"] = any(
+            p["class"] == "MockReadController" and p["method"] == "getThing"
+            for p in aura_probes)
+        checks["aura probe write blocked"] = not any(
+            p["method"] == "saveThing" for p in aura_probes)
+        checks["aura namespace split"] = any(
+            p["namespace"] == "pkg" and p["class"] == "MockPkgController"
+            and p["method"] == "getPkgThing" for p in aura_probes)
+        run7 = json.load((out7 / "run.json").open())
+        checks["aura probe recorded"] = any(
+            (p.get("access") or {}).get("read_probes", {}).get(
+                "MockReadController.getThing", {}).get("tech") == "aura"
+            and (p.get("access") or {}).get("read_probes", {}).get(
+                "MockReadController.getThing", {}).get("outcome") == "invoked"
+            for p in run7["prefixes"])
+
         # budget exhaustion keeps the partial prefix and records why
         out5 = Path(td) / "run-budget"
         rc5 = run(f"http://127.0.0.1:{port}/Alpha", out5, "--budget", "2")
@@ -132,8 +162,41 @@ def main() -> int:
         checks["malformed aura"] = (
             rc6 == 0 and run6["prefixes"][0]["tech"] == "non_sf")
 
+        # the only write: explicit, scoped, single User field
+        srv.writes = []
+        srv.debug_mode_value = False
+        scope = Path(td) / "scope.txt"
+        scope.write_text("127.0.0.1\n", encoding="utf-8")
+        out8 = Path(td) / "run-debug-write"
+        rc8 = run(f"http://127.0.0.1:{port}/Alpha", out8,
+                  "--set-debug-mode", "on", "--scope", str(scope),
+                  "--no-oracle", "--budget", "120")
+        out8 = run_dir(out8)
+        writes = list(getattr(srv, "writes", []))
+        checks["debug write payload"] = any(
+            w["params"].get("apiName") == "User"
+            and w["params"].get("recordId") == "005000000000001"
+            and w["params"].get("recordInput", {}).get("fields", {}).get(
+                "UserPreferencesUserDebugModePref") is True
+            for w in writes)
+        run8 = json.load((out8 / "run.json").open())
+        checks["debug write recorded"] = any(
+            p["access"].get("debug_mode") == "enabled"
+            and (p["access"].get("debug_mode_write") or {}
+                 ).get("result") == "enabled"
+            for p in run8["prefixes"])
+        checks["debug write finding"] = any(
+            f["rule"] == "DEBUG_MODE_ENABLED" for f in run8["findings"])
+
+        # no --scope -> refuse before any traffic
+        rc9 = run(f"http://127.0.0.1:{port}/Alpha",
+                  Path(td) / "run-debug-refuse", "--set-debug-mode", "on")
+        checks["debug write needs scope"] = rc9 == 2
+
         findings = json.load((out / "findings.json").open())
         checks["findings"] = any(f["rule"] == "GUEST_ROWS" for f in findings)
+        checks["debug mode finding"] = any(
+            f["rule"] == "DEBUG_MODE_ENABLED" for f in findings)
         checks["no gaps"] = json.load((out / "summary.json").open())["gaps"] == []
         checks["discovery"] = any(
             p["key"].endswith("/Beta")

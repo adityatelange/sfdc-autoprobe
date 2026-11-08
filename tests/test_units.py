@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import tempfile
 import urllib.request
@@ -13,14 +14,18 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from autoprobe.apex import enumerate_all, oracle_state, probe_reads  # noqa: E402
+from autoprobe.apex import (enumerate_all, oracle_state, probe_outcome,  # noqa: E402
+                            probe_reads)
+from autoprobe.aura import (acquire_via_pageloader,  # noqa: E402
+                            parse as parse_defs)
 from autoprobe.classify import parse_aura  # noqa: E402
 from autoprobe.cli import (non_negative_float, non_negative_int,  # noqa: E402
                            positive_int)
-from autoprobe.client import (Fetcher, PrefixInfo, Run,  # noqa: E402
-                              classify_method)
+from autoprobe.client import (Fetcher, MethodInfo, PrefixInfo, Run,  # noqa: E402
+                              classify_method, split_apex_class)
 from autoprobe.http import Resp, Transport  # noqa: E402
-from autoprobe.objects import _errors_for_object  # noqa: E402
+from autoprobe.objects import (_errors_for_object, debug_mode,  # noqa: E402
+                               set_debug_mode)
 from autoprobe.outputs import findings  # noqa: E402
 
 
@@ -60,6 +65,8 @@ def test_oracle_state() -> int:
         '{"actions":[{"state":"ERROR","message":'
         '"No apex action available for Foo.bar"}]}': "class_granted",
         "You do not have access to the Apex class Foo": "class_exists_denied",
+        "This feature is not currently enabled for this user type or org: [Wave]":
+            "feature_disabled",
         '{"state":"ERROR","message":"clientOutOfSync"}': "out_of_sync",
         "Apex class Foo was not found": "not_found",
         '{"actions":[{"state":"SUCCESS"}]}': "exists",
@@ -73,17 +80,221 @@ def test_oracle_state() -> int:
 
 
 def test_unsupported_layers() -> int:
-    """VF and non-LWR probes must explain why nothing was enumerated."""
+    """VF probes explain the skip; Aura is now a supported probe transport."""
     vf = PrefixInfo(host="h", prefix="/vf", tech="vf")
     enumerate_all(None, "h", "/vf", vf)  # type: ignore[arg-type]
     assert "methods_unimplemented" in vf.access, vf.access
     assert vf.access["methods_unimplemented"].startswith("vf:"), vf.access
 
+    probe_reads(None, "h", "/vf", vf, {"getThing"})  # type: ignore[arg-type]
+    assert "probe_skipped" in vf.access, vf.access
+    assert "lwr/aura" in vf.access["probe_skipped"], vf.access
+
     aura = PrefixInfo(host="h", prefix="/a", tech="aura")
     probe_reads(None, "h", "/a", aura, {"getThing"})  # type: ignore[arg-type]
-    assert "probe_skipped" in aura.access, aura.access
-    assert "LWR-only" in aura.access["probe_skipped"], aura.access
-    return 2
+    assert "probe_skipped" not in aura.access, aura.access
+    return 3
+
+
+def test_probe_outcome() -> int:
+    """Aura returns HTTP 200 on failure; the action state/error is the signal."""
+    success = Resp(200, {}, json.dumps({"actions": [
+        {"state": "SUCCESS", "returnValue": {"ok": True}}]}), "u")
+    got = probe_outcome(success)
+    assert got["outcome"] == "invoked" and got["state"] == "SUCCESS", got
+
+    wrong_params = Resp(200, {}, json.dumps({"actions": [{
+        "state": "ERROR",
+        "error": [{"exceptionType": "System.StringException",
+                   "message": "Value provided is invalid for action parameter "
+                              "'x' of type 'String'"}]}]}), "u")
+    got = probe_outcome(wrong_params)
+    assert got["outcome"] == "exists_params_required", got
+    assert got["exception_type"] == "System.StringException", got
+
+    denied = Resp(200, {}, json.dumps({"actions": [{
+        "state": "ERROR",
+        "error": [{"message": "You do not have access to the Apex class X"}]}]}),
+        "u")
+    assert probe_outcome(denied)["outcome"] == "denied"
+
+    lwr = Resp(200, {}, json.dumps({"returnValue": {"ok": True}}), "u")
+    assert probe_outcome(lwr)["outcome"] == "invoked"
+    assert "outcome" not in probe_outcome(Resp(500, {}, "not json", "u"))
+    return 5
+
+
+def test_apex_namespaces() -> int:
+    """Managed-package `ns.Class` descriptors and LWC imports parse intact."""
+    assert split_apex_class("Local") == ("", "Local")
+    assert split_apex_class("pkg.MyController") == ("pkg", "MyController")
+    got = {(m.cls, m.method) for m in parse_defs(
+        "apex://pkg.MyController/ACTION$getThing;"
+        "@salesforce/apex/pkg2.Other.getTwo;"
+        "apex://Local/ACTION$getLocal")}
+    assert ("pkg.MyController", "getThing") in got, got
+    assert ("pkg2.Other", "getTwo") in got, got
+    assert ("Local", "getLocal") in got, got
+    return 5
+
+
+def test_probe_namespace() -> int:
+    """A namespaced class is split into namespace/classname for the probe."""
+    class Fake:
+        def __init__(self) -> None:
+            self.params: list[dict] = []
+
+        def aura(self, prefix: str, descriptor: str, params: dict, **kw):
+            self.params.append(params)
+            return Resp(200, {}, json.dumps({"actions": [{
+                "state": "SUCCESS", "returnValue": {}}]}), "u")
+
+    f = Fake()
+    out = PrefixInfo(host="h", prefix="/a", tech="aura")
+    out.methods = [MethodInfo(cls="pkg.ProbeController", method="getThing",
+                              classification="read", source="test")]
+    probe_reads(f, "h", "/a", out, {"getThing"})  # type: ignore[arg-type]
+    assert f.params[0]["namespace"] == "pkg", f.params
+    assert f.params[0]["classname"] == "ProbeController", f.params
+    assert out.access["read_probes"][
+        "pkg.ProbeController.getThing"]["outcome"] == "invoked"
+    return 3
+
+
+def test_pageloader_attrs() -> int:
+    """pageLoader needs the route id as viewId and the UUID in params.viewid."""
+    class Fake:
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        def aura(self, prefix: str, descriptor: str, params: dict, **kw):
+            self.calls.append(params)
+            if params.get("name") == "markup://siteforce:routerInitializer":
+                rv = {"model": {"routes": {"/": {
+                    "id": "route-id", "view_uuid": "view-uuid",
+                    "view_uddid": "uddid", "event": "home",
+                    "themeLayoutType": "Inner"}}}}
+                return Resp(200, {}, json.dumps(
+                    {"actions": [{"returnValue": rv}]}), "u")
+            return Resp(200, {}, json.dumps({"actions": [{
+                "state": "SUCCESS",
+                "returnValue": "apex://DemoController/ACTION$getThing"}]}), "u")
+
+    f = Fake()
+    out = PrefixInfo(host="h", prefix="/a", tech="aura")
+    acquire_via_pageloader(f, "h", "/a", out, max_routes=1)  # type: ignore[arg-type]
+    attrs = f.calls[1]["attributes"]
+    assert attrs["viewId"] == "route-id", attrs
+    assert attrs["params"]["viewid"] == "view-uuid", attrs
+    assert attrs["hasAttrVaringCmps"] is False, attrs
+    assert attrs["priority"] == "0", attrs
+    assert "DemoController" in {m.cls for m in out.methods}, out.methods
+    return 6
+
+
+def test_debug_mode() -> int:
+    """Read the guest debug-mode flag; never issue the enabling write."""
+    class Fake:
+        def __init__(self, value) -> None:
+            self.value = value
+            self.queries: list[str] = []
+
+        def gql(self, prefix: str, query: str):
+            self.queries.append(query)
+            return {"data": {"uiapi": {"query": {"User": {"edges": [
+                {"node": {"UserPreferencesUserDebugModePref":
+                          {"value": self.value}}}]}}}}}
+
+    on = PrefixInfo(host="h", prefix="/a")
+    on.access["guest_user"] = ["005000000000001"]
+    debug_mode(Fake(True), "/a", on)  # type: ignore[arg-type]
+    assert on.access["debug_mode"] == "enabled", on.access
+
+    off = PrefixInfo(host="h", prefix="/a")
+    off.access["guest_user"] = "005000000000001"
+    debug_mode(Fake(False), "/a", off)  # type: ignore[arg-type]
+    assert off.access["debug_mode"] == "disabled", off.access
+
+    unknown = PrefixInfo(host="h", prefix="/a")
+    unknown.access["guest_user"] = "005000000000001"
+    debug_mode(Fake(None), "/a", unknown)  # type: ignore[arg-type]
+    assert unknown.access["debug_mode"] == "unknown", unknown.access
+
+    no_id = PrefixInfo(host="h", prefix="/a")
+    debug_mode(Fake(True), "/a", no_id)  # type: ignore[arg-type]
+    assert no_id.access["debug_mode"] == "no_guest_id", no_id.access
+    return 4
+
+
+def test_set_debug_mode() -> int:
+    """The write targets one User field, respects state, and records errors."""
+    class Fake:
+        def __init__(self, body: dict) -> None:
+            self.body = body
+            self.calls: list[tuple[str, dict]] = []
+
+        def aura(self, prefix: str, descriptor: str, params: dict, **kw):
+            self.calls.append((descriptor, params))
+            return Resp(200, {}, json.dumps(self.body), "u")
+
+    ok = {"actions": [{"state": "SUCCESS", "returnValue": {}}]}
+
+    out = PrefixInfo(host="h", prefix="/a", tech="aura")
+    out.access["guest_user"] = ["005000000000001"]
+    out.access["debug_mode"] = "disabled"
+    f = Fake(ok)
+    set_debug_mode(f, "/a", out, True)  # type: ignore[arg-type]
+    desc, params = f.calls[0]
+    assert desc.endswith("RecordUiController/ACTION$updateRecord"), desc
+    assert params["apiName"] == "User" and params["recordId"] == "005000000000001"
+    assert params["recordInput"]["fields"][
+        "UserPreferencesUserDebugModePref"] is True
+    assert out.access["debug_mode"] == "enabled"
+    assert out.access["debug_mode_write"]["result"] == "enabled"
+
+    already = PrefixInfo(host="h", prefix="/a", tech="aura")
+    already.access["guest_user"] = "005000000000001"
+    already.access["debug_mode"] = "enabled"
+    f2 = Fake(ok)
+    set_debug_mode(f2, "/a", already, True)  # type: ignore[arg-type]
+    assert f2.calls == []
+    assert "already" in already.access["debug_mode_write"]
+
+    off = PrefixInfo(host="h", prefix="/a", tech="aura")
+    off.access["guest_user"] = "005000000000001"
+    off.access["debug_mode"] = "unknown"
+    f3 = Fake(ok)
+    set_debug_mode(f3, "/a", off, False)  # type: ignore[arg-type]
+    assert f3.calls[0][1]["recordInput"]["fields"][
+        "UserPreferencesUserDebugModePref"] is False
+    assert off.access["debug_mode"] == "disabled"
+
+    err = PrefixInfo(host="h", prefix="/a", tech="aura")
+    err.access["guest_user"] = "005000000000001"
+    err.access["debug_mode"] = "disabled"
+    f4 = Fake({"actions": [{"state": "ERROR", "error": [
+        {"message": "denied"}]}]})
+    set_debug_mode(f4, "/a", err, True)  # type: ignore[arg-type]
+    assert err.access["debug_mode_write"]["result"] == "error"
+    assert err.access["debug_mode"] == "disabled"
+
+    no_id = PrefixInfo(host="h", prefix="/a", tech="aura")
+    f5 = Fake(ok)
+    set_debug_mode(f5, "/a", no_id, True)  # type: ignore[arg-type]
+    assert f5.calls == []
+    assert "no guest" in no_id.access["debug_mode_write"]
+    return 5
+
+
+def test_debug_finding() -> int:
+    """An enabled guest debug mode is reported as a finding."""
+    run = Run(seed="https://example.test/")
+    p = PrefixInfo(host="example.test", prefix="/a", tech="aura")
+    p.access["debug_mode"] = "enabled"
+    run.prefixes.append(p)
+    out = findings(run)
+    assert any(f["rule"] == "DEBUG_MODE_ENABLED" for f in out), out
+    return 1
 
 
 def test_oracle_finding() -> int:
@@ -178,7 +389,10 @@ def main() -> int:
     for fn in (test_classify_method, test_oracle_state,
                test_unsupported_layers, test_oracle_finding,
                test_cli_bounds, test_error_attribution,
-               test_malformed_aura, test_proxy_wiring):
+               test_malformed_aura, test_proxy_wiring,
+               test_probe_outcome, test_pageloader_attrs,
+               test_apex_namespaces, test_probe_namespace,
+               test_debug_mode, test_set_debug_mode, test_debug_finding):
         n = fn()
         print(f"PASS {fn.__name__} ({n})")
         total += n

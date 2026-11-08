@@ -4,14 +4,20 @@ from __future__ import annotations
 import json
 import re
 
-from .aura import acquire_via_pageloader, from_components, from_defs
-from .client import Fetcher, MethodInfo, PrefixInfo, classify_method, short
+from .aura import (acquire_via_pageloader, from_components, from_defs,
+                   is_success)
+from .client import (BudgetExceeded, Fetcher, HostNotAllowed, MethodInfo,
+                     PrefixInfo, classify_method, short, split_apex_class)
 from .discovery import lwr_views
 from .classify import LWR_BRIDGE
 
-APEX_RE = re.compile(r"@salesforce/apex/([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)")
-AURA_APEX_RE = re.compile(r"apex://([A-Za-z0-9_]+)/ACTION\$([A-Za-z0-9_]+)")
-AURA_CLASS_RE = re.compile(r"apex://([A-Za-z0-9_]+)(?![/])")
+CLASS_PART = r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)?"
+APEX_RE = re.compile(
+    rf"@salesforce/apex/({CLASS_PART})\.([A-Za-z0-9_]+)")
+AURA_APEX_RE = re.compile(
+    rf"apex://({CLASS_PART})/ACTION\$([A-Za-z0-9_]+)")
+AURA_CLASS_RE = re.compile(
+    rf"apex://({CLASS_PART})(?![A-Za-z0-9_/:.])")
 
 STANDARD_VIEWS = {"home", "login", "register", "forgotPassword",
                   "checkPasswordResetEmail", "error", "newsDetail",
@@ -54,7 +60,7 @@ def _aura_components(f: Fetcher, prefix: str, out: PrefixInfo) -> None:
         except Exception as exc:  # noqa: BLE001
             out.errors.append(f"cmpdef {name}: {type(exc).__name__}")
             continue
-        if '"state":"SUCCESS"' not in body and "returnValue" not in body:
+        if not is_success(body) and "returnValue" not in body:
             out.access.setdefault("components", {})[name] = short(body, 120)
             continue
         routes |= {m.group(1) for m in ROUTE_RE.finditer(body)}
@@ -143,8 +149,8 @@ def _dedupe(methods: list[MethodInfo]) -> list[MethodInfo]:
 
 
 ORACLE_KNOWN_STATES = frozenset({
-    "class_granted", "class_exists_denied", "out_of_sync", "not_found",
-    "exists",
+    "class_granted", "class_exists_denied", "feature_disabled", "out_of_sync",
+    "not_found", "exists",
 })
 
 
@@ -160,11 +166,13 @@ def oracle_state(body: str) -> str:
         return "class_granted"          # resolved, method does not exist
     if "do not have access to the Apex class" in text:
         return "class_exists_denied"    # exists, guest blocked
+    if "This feature is not currently enabled" in text:
+        return "feature_disabled"       # ApexActionController gated for this user
     if "clientOutOfSync" in text:
         return "out_of_sync"
     if "not found" in text.lower() or "invalid" in text.lower():
         return "not_found"
-    if '"state":"SUCCESS"' in text:
+    if is_success(text):
         return "exists"
     return "unknown"
 
@@ -178,9 +186,10 @@ def class_oracle(f: Fetcher, prefix: str, out: PrefixInfo,
     classes = [c for c in sorted({m.cls for m in out.methods})
                if c not in framework][:max_classes]
     for cls in classes:
+        namespace, classname = split_apex_class(cls)
         try:
             resp = f.aura(prefix, "aura://ApexActionController/ACTION$execute",
-                          {"namespace": "", "classname": cls,
+                          {"namespace": namespace, "classname": classname,
                            "method": "autoprobe_probe_no_such_method",
                            "params": {}, "cacheable": False,
                            "isContinuation": False})
@@ -189,16 +198,72 @@ def class_oracle(f: Fetcher, prefix: str, out: PrefixInfo,
             out.access.setdefault("class_oracle", {})[cls] = state
             if state == "unknown":
                 out.access.setdefault("class_oracle_detail", {})[cls] = short(body, 160)
+        except (BudgetExceeded, HostNotAllowed):
+            raise
         except Exception as exc:  # noqa: BLE001
             out.access.setdefault("class_oracle", {})[cls] = type(exc).__name__
 
 
+def probe_state(message: str) -> str:
+    """Classify an Aura/LWR probe error message.
+
+    Aura answers HTTP 200 even when the action failed, so the meaningful
+    signal lives in `actions[0].error[].message`.
+    """
+    low = (message or "").lower()
+    if "value provided is invalid for action parameter" in low:
+        return "exists_params_required"   # method resolved; shape was wrong
+    if "do not have access" in low:
+        return "denied"
+    if "this feature is not currently enabled" in low:
+        return "feature_disabled"
+    if "no apex action available" in low:
+        return "not_found"
+    return "error"
+
+
+def probe_outcome(resp) -> dict:
+    """Summarise a probe response: HTTP status plus Aura action state/error."""
+    body = getattr(resp, "body", "") or ""
+    out: dict = {"status": getattr(resp, "status", 0), "head": short(body, 160)}
+    try:
+        payload = json.loads(body)
+    except Exception:  # noqa: BLE001
+        return out
+    if not isinstance(payload, dict):
+        return out
+    acts = payload.get("actions")
+    if isinstance(acts, list) and acts and isinstance(acts[0], dict):
+        act = acts[0]
+        if act.get("state"):
+            out["state"] = act["state"]
+        errs = act.get("error") or []
+        if isinstance(errs, list) and errs and isinstance(errs[0], dict):
+            msg = str(errs[0].get("message", ""))
+            if msg:
+                out["error"] = msg[:200]
+                out["outcome"] = probe_state(msg)
+            if errs[0].get("exceptionType"):
+                out["exception_type"] = errs[0]["exceptionType"]
+            if "isUserDefinedException" in errs[0]:
+                out["user_defined"] = bool(errs[0]["isUserDefinedException"])
+        elif act.get("state") == "SUCCESS":
+            out["outcome"] = "invoked"
+    elif "returnValue" in payload:
+        out["outcome"] = "invoked"          # LWR bridge shape
+    return out
+
+
 def probe_reads(f: Fetcher, host: str, prefix: str, out: PrefixInfo,
                 allow: set[str], max_probes: int = 20) -> None:
-    """Invoke ONLY allow-listed, read-classified methods with params {}."""
-    if out.tech != "lwr":
+    """Invoke ONLY allow-listed, read-classified methods with params {}.
+
+    Aura and LWR have different transports but share the same gate: the method
+    must classify as `read` and appear verbatim in the operator's allow-list.
+    """
+    if out.tech not in ("lwr", "aura"):
         out.access["probe_skipped"] = (
-            f"tech={out.tech}: probes are LWR-only")
+            f"tech={out.tech}: probes support lwr/aura only")
         return
     done = 0
     for m in out.methods:
@@ -206,13 +271,23 @@ def probe_reads(f: Fetcher, host: str, prefix: str, out: PrefixInfo,
             break
         if m.classification != "read" or m.method not in allow:
             continue
-        payload = {"namespace": "", "classname": m.cls, "method": m.method,
-                   "params": {}, "cacheable": False, "isContinuation": False}
+        namespace, classname = split_apex_class(m.cls)
+        payload = {"namespace": namespace, "classname": classname,
+                   "method": m.method, "params": {}, "cacheable": False,
+                   "isContinuation": False}
+        key = f"{m.cls}.{m.method}"
         try:
-            resp = f.t.post_json(f.url(prefix + LWR_BRIDGE), payload)
-            out.access.setdefault("read_probes", {})[f"{m.cls}.{m.method}"] = {
-                "status": resp.status, "head": short(resp.body, 160)}
+            if out.tech == "lwr":
+                resp = f.t.post_json(f.url(prefix + LWR_BRIDGE), payload)
+            else:
+                resp = f.aura(prefix,
+                              "aura://ApexActionController/ACTION$execute",
+                              payload)
+            out.access.setdefault("read_probes", {})[key] = {
+                "tech": out.tech, **probe_outcome(resp)}
             done += 1
+        except (BudgetExceeded, HostNotAllowed):
+            raise
         except Exception as exc:  # noqa: BLE001
-            out.access.setdefault("read_probes", {})[
-                f"{m.cls}.{m.method}"] = type(exc).__name__
+            out.access.setdefault("read_probes", {})[key] = {
+                "tech": out.tech, "error": type(exc).__name__}
