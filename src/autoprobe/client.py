@@ -189,19 +189,67 @@ class Fetcher:
         return self.t.sent
 
 
+DENY_TOKENS = frozenset({
+    "save", "create", "delete", "update", "remove", "insert", "upsert",
+    "merge", "send", "trigger", "generate", "submit", "upload", "replace",
+    "set", "assign", "close", "cancel", "process", "initiate", "call", "add",
+    "edit", "commit", "run", "execute", "resend", "verify", "confirm",
+    "reject", "activate", "deactivate", "apply", "post", "put", "notify",
+    "schedule",
+})
+ALLOW_TOKENS = frozenset({
+    "get", "is", "has", "can", "fetch", "list", "check", "find", "calculate",
+    "count",
+})
+
+_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
+_ACRONYM_BOUNDARY_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_TOKEN_SPLIT_RE = re.compile(r"[^A-Za-z0-9]+")
+
+
+def _name_tokens(name: str) -> list[str]:
+    """Split `getAndDeleteFile` / `get_and_delete_file` into lowercase words."""
+    spaced = _CAMEL_BOUNDARY_RE.sub(r"\1 \2", name)
+    spaced = _ACRONYM_BOUNDARY_RE.sub(r"\1 \2", spaced)
+    return [t.lower() for t in _TOKEN_SPLIT_RE.split(spaced) if t]
+
+
 def classify_method(name: str) -> str:
-    deny = ("save", "create", "delete", "update", "remove", "insert", "upsert",
-            "merge", "send", "trigger", "generate", "submit", "upload",
-            "replace", "set", "assign", "close", "cancel", "process",
-            "initiate", "call", "add", "edit", "commit", "run", "execute",
-            "resend", "verify", "confirm", "reject", "activate", "deactivate",
-            "apply", "post", "put", "notify", "schedule")
-    allow = ("get", "is", "has", "can", "fetch", "list", "check", "find",
-             "calculate", "count")
-    low = name.lower()
-    if any(low.startswith(p) for p in deny):
+    """Classify an Apex method name as `read` / `write` / `unknown`.
+
+    Deny always wins. Words are compared whole, so `getUpdatedRecords` stays a
+    read while `getAndDeleteFile` and `isUpdateAllowed` are writes; that avoids
+    substring false positives such as `getSenderInfo` / `getSetting`.
+    Ambiguous names fail closed to `unknown`.
+    """
+    tokens = _name_tokens(name)
+    if not tokens:
+        return "unknown"
+
+    # A mutating verb anywhere in the name wins, not just at the front.
+    if any(t in DENY_TOKENS for t in tokens):
         return "write"
-    if any(low.startswith(p) for p in allow):
+
+    first = tokens[0]
+    if len(tokens) == 1:
+        # No word boundaries to inspect ("getdeletedfile"): fail closed when a
+        # deny stem is embedded, otherwise allow a known read prefix.
+        if first in ALLOW_TOKENS:
+            return "read"
+        for verb in ALLOW_TOKENS:
+            if first.startswith(verb):
+                if any(d in first for d in DENY_TOKENS if len(d) >= 3):
+                    return "unknown"
+                return "read"
+        if any(first.startswith(d) for d in DENY_TOKENS):
+            return "write"
+        return "unknown"
+
+    if first in ALLOW_TOKENS:
+        return "read"
+    if any(first.startswith(d) for d in DENY_TOKENS):
+        return "write"
+    if any(first.startswith(a) for a in ALLOW_TOKENS):
         return "read"
     return "unknown"
 

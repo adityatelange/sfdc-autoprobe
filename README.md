@@ -46,7 +46,11 @@ sfdc-autoprobe --seed https://host/ --authorized --discover --insecure
 8. Apex descriptors: LWR view bundles automatically; Aura via route table,
    pageLoader, captured defs (see below)
 9. class-existence oracle on every discovered class - **never executes a method**
-10. optional: read-only probes with `--probe-read` + `--allow-list`
+10. optional: read-only probes with `--probe-read` + `--allow-list` (LWR only)
+
+Visualforce prefixes are classified but descriptor enumeration is not
+implemented: they carry `methods_unimplemented` in `run.json` instead of a
+silent `methods=0`. `--probe-read` on a non-LWR prefix records `probe_skipped`.
 
 ## Data handling - no bulk dump
 
@@ -131,7 +135,7 @@ A saved `auraCmpDef` bundle works the same way with `--bundles capture.js`.
 | `--bundles FILE\|DIR` | parse saved auraCmpDef bundles offline |
 | `--components FILE` | component names for `getComponent` |
 | `--state FILE` / `--learn HOST:/PREFIX:PATH` / `--no-state` | per-site capture registry |
-| `--probe-read --allow-list F` | invoke only allow-listed read methods with `{}` |
+| `--probe-read --allow-list F` | invoke only allow-listed read methods with `{}` (LWR only) |
 | `--compare old/matrix.csv` | remediation diff |
 | `--dry-run` | gate without sending |
 
@@ -166,7 +170,8 @@ Exit codes: `0` complete, `2` refused (no `--authorized`, scope mismatch,
 ## Tests
 
 ```bash
-uv run python tests/test_smoke.py      # 12 checks, local mock, no external traffic
+uv run python tests/test_smoke.py      # 18 checks, local mock, no external traffic
+uv run python tests/test_units.py      # 51 checks, no network
 ```
 
 ## Layout
@@ -190,7 +195,8 @@ autoprobe/                 the scanner (this package)
 │   └── state.py           per-site capture registry
 └── tests/
     ├── mock_server.py     local Experience Cloud mock
-    └── test_smoke.py      12 end-to-end checks, no external traffic
+    ├── test_smoke.py      18 end-to-end checks, no external traffic
+    └── test_units.py      51 unit checks, no network
 ├── legacy/                    older one-off scripts, not part of the package
 └── bin/                       shared venv (python, uv tooling)
 ```

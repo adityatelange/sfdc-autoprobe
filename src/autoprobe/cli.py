@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,6 +31,35 @@ from .history import history_samples
 from .objects import (access_paths, counts, fields, files,
                       sample_records, site_map)
 from .classify import classify
+
+
+def non_negative_int(value: str) -> int:
+    try:
+        n = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"expected an integer, got {value!r}") from exc
+    if n < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0, got {n}")
+    return n
+
+
+def positive_int(value: str) -> int:
+    n = non_negative_int(value)
+    if n == 0:
+        raise argparse.ArgumentTypeError("must be >= 1, got 0")
+    return n
+
+
+def non_negative_float(value: str) -> float:
+    try:
+        x = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"expected a number, got {value!r}") from exc
+    if not math.isfinite(x) or x < 0:
+        raise argparse.ArgumentTypeError(f"must be a finite number >= 0, got {x}")
+    return x
 
 
 def load_scope(path: str) -> set[str]:
@@ -61,12 +91,13 @@ def main() -> int:
                     help="file of allowed hostnames (optional but recommended)")
     ap.add_argument("--authorized", action="store_true",
                     help="acknowledge you are authorised to test the target")
-    ap.add_argument("--depth", type=int, default=1)
-    ap.add_argument("--max-prefixes", type=int, default=10)
-    ap.add_argument("--max-objects", type=int, default=60)
-    ap.add_argument("--budget", type=int, default=500)
-    ap.add_argument("--rate", type=float, default=5.0)
-    ap.add_argument("--timeout", type=int, default=20)
+    ap.add_argument("--depth", type=non_negative_int, default=1)
+    ap.add_argument("--max-prefixes", type=positive_int, default=10)
+    ap.add_argument("--max-objects", type=non_negative_int, default=60)
+    ap.add_argument("--budget", type=positive_int, default=500)
+    ap.add_argument("--rate", type=non_negative_float, default=5.0,
+                    help="requests/second; 0 disables throttling")
+    ap.add_argument("--timeout", type=positive_int, default=20)
     ap.add_argument("--proxy", default=None)
     ap.add_argument("--insecure", action="store_true")
     ap.add_argument("--out", default="")
@@ -74,7 +105,7 @@ def main() -> int:
     ap.add_argument("--discover", action="store_true")
     ap.add_argument("--no-fields", action="store_true")
     ap.add_argument("--no-files", action="store_true")
-    ap.add_argument("--samples", type=int, default=5,
+    ap.add_argument("--samples", type=non_negative_int, default=5,
                     help="records/bodies saved per accessible object (default 5)")
     ap.add_argument("--counts-only", action="store_true",
                     help="no record data at all: no history rows, no file body")
@@ -245,7 +276,7 @@ def main() -> int:
                 except Exception as exc:  # noqa: BLE001
                     p.errors.append(f"apex: {type(exc).__name__}: {exc}")
 
-            if args.probe_read and allow and p.tech == "lwr":
+            if args.probe_read and allow:
                 try:
                     probe_reads(f, seed_host, prefix, p, allow)
                 except Exception as exc:  # noqa: BLE001

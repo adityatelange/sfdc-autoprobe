@@ -92,6 +92,46 @@ def main() -> int:
             m["class"] == "MockReg2" and m["classification"] == "read"
             for m in reg_methods)
 
+        # LWR + --probe-read: only allow-listed reads reach the bridge
+        srv.probes = []
+        allow = Path(td) / "allow.txt"
+        allow.write_text("ProbeReadController.getThing\n"
+                         "ProbeWriteController.saveThing\n", encoding="utf-8")
+        out4 = Path(td) / "run-probe"
+        rc4 = run(f"http://127.0.0.1:{port}/Lwr", out4, "--no-oracle",
+                  "--probe-read", "--allow-list", str(allow))
+        out4 = run_dir(out4)
+        probes = list(getattr(srv, "probes", []))
+        checks["probe read invoked"] = any(
+            x["class"] == "ProbeReadController" and x["method"] == "getThing"
+            for x in probes)
+        checks["probe write blocked"] = not any(
+            x["method"] == "saveThing" for x in probes)
+        run4 = json.load((out4 / "run.json").open())
+        checks["probe recorded"] = any(
+            (p.get("access") or {}).get("read_probes", {}).get(
+                "ProbeReadController.getThing")
+            for p in run4["prefixes"])
+        checks["lwr classified"] = rc4 == 0 and any(
+            p["tech"] == "lwr" for p in run4["prefixes"])
+
+        # budget exhaustion keeps the partial prefix and records why
+        out5 = Path(td) / "run-budget"
+        rc5 = run(f"http://127.0.0.1:{port}/Alpha", out5, "--budget", "2")
+        out5 = run_dir(out5)
+        run5 = json.load((out5 / "run.json").open())
+        checks["budget partial"] = (
+            rc5 == 3 and len(run5["prefixes"]) == 1
+            and any("budget exhausted" in n for n in run5["notes"]))
+
+        # a non-JSON Aura reply must not crash classification
+        out6 = Path(td) / "run-junk"
+        rc6 = run(f"http://127.0.0.1:{port}/Junk", out6)
+        out6 = run_dir(out6)
+        run6 = json.load((out6 / "run.json").open())
+        checks["malformed aura"] = (
+            rc6 == 0 and run6["prefixes"][0]["tech"] == "non_sf")
+
         findings = json.load((out / "findings.json").open())
         checks["findings"] = any(f["rule"] == "GUEST_ROWS" for f in findings)
         checks["no gaps"] = json.load((out / "summary.json").open())["gaps"] == []

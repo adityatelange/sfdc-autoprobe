@@ -35,6 +35,11 @@ def enumerate_all(f: Fetcher, host: str, prefix: str, out: PrefixInfo,
             from_components(f, host, prefix, out, components)
         if not defs and not components:
             acquire_via_pageloader(f, host, prefix, out)
+    elif out.tech == "vf":
+        # Visualforce is classified but descriptor enumeration is not
+        # implemented; say so instead of silently reporting methods=0.
+        out.access["methods_unimplemented"] = (
+            "vf: controller/RemoteAction enumeration is not implemented")
 
 
 def _aura_components(f: Fetcher, prefix: str, out: PrefixInfo) -> None:
@@ -137,6 +142,33 @@ def _dedupe(methods: list[MethodInfo]) -> list[MethodInfo]:
     return out
 
 
+ORACLE_KNOWN_STATES = frozenset({
+    "class_granted", "class_exists_denied", "out_of_sync", "not_found",
+    "exists",
+})
+
+
+def oracle_state(body: str) -> str:
+    """Map an Apex execution error body to a stable oracle state.
+
+    Kept as a pure function so the expected Salesforce wording is covered by
+    offline fixtures; an unrecognised reply becomes `unknown` rather than an
+    opaque snippet, and `outputs.findings` raises it as a finding.
+    """
+    text = body or ""
+    if "No apex action available for" in text:
+        return "class_granted"          # resolved, method does not exist
+    if "do not have access to the Apex class" in text:
+        return "class_exists_denied"    # exists, guest blocked
+    if "clientOutOfSync" in text:
+        return "out_of_sync"
+    if "not found" in text.lower() or "invalid" in text.lower():
+        return "not_found"
+    if '"state":"SUCCESS"' in text:
+        return "exists"
+    return "unknown"
+
+
 def class_oracle(f: Fetcher, prefix: str, out: PrefixInfo,
                  max_classes: int = 5) -> None:
     """Probe class existence WITHOUT executing a real method."""
@@ -153,19 +185,10 @@ def class_oracle(f: Fetcher, prefix: str, out: PrefixInfo,
                            "params": {}, "cacheable": False,
                            "isContinuation": False})
             body = getattr(resp, "body", "") or ""
-            if "No apex action available for" in body:
-                state = "class_granted"          # resolved, method does not exist
-            elif "do not have access to the Apex class" in body:
-                state = "class_exists_denied"    # exists, guest blocked
-            elif "clientOutOfSync" in body:
-                state = "out_of_sync"
-            elif "not found" in body.lower() or "invalid" in body.lower():
-                state = "not_found"
-            elif '"state":"SUCCESS"' in body:
-                state = "exists"
-            else:
-                state = short(body, 80)
+            state = oracle_state(body)
             out.access.setdefault("class_oracle", {})[cls] = state
+            if state == "unknown":
+                out.access.setdefault("class_oracle_detail", {})[cls] = short(body, 160)
         except Exception as exc:  # noqa: BLE001
             out.access.setdefault("class_oracle", {})[cls] = type(exc).__name__
 
@@ -174,6 +197,8 @@ def probe_reads(f: Fetcher, host: str, prefix: str, out: PrefixInfo,
                 allow: set[str], max_probes: int = 20) -> None:
     """Invoke ONLY allow-listed, read-classified methods with params {}."""
     if out.tech != "lwr":
+        out.access["probe_skipped"] = (
+            f"tech={out.tech}: probes are LWR-only")
         return
     done = 0
     for m in out.methods:

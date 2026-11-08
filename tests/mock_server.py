@@ -47,6 +47,8 @@ class H(BaseHTTPRequestHandler):
                 f"<url><loc>http://127.0.0.1:{self.server.server_port}/Beta/s/</loc></url>"
                 "</urlset>"), "application/xml")
         if p.endswith("/webruntime/api/apex/execute"):
+            if p.startswith("/Junk"):
+                return self._send(404, "not found", "text/plain")
             return self._send(400, json.dumps(
                 {"returnValue": 'JSONObject["classname"] not found.',
                  "cacheable": False}))
@@ -61,8 +63,19 @@ class H(BaseHTTPRequestHandler):
                 '{"n":"getThing","descriptor":"apex://MockReadController/ACTION$getThing"}]}];'
                 'var m=["@salesforce/apex/MockReadController.getThing"];',
                 "application/javascript")
-        if p.endswith("/webruntime/view/x"):
-            return self._send(200, "LWR.define('x');", "application/javascript")
+        if "/webruntime/view/" in p:
+            return self._send(
+                200,
+                'import {x} from "@salesforce/apex/ProbeReadController.getThing";'
+                'var y="@salesforce/apex/ProbeWriteController.saveThing";',
+                "application/javascript")
+        if "/webruntime/api/data/" in p:
+            return self._send(200, "{}", "application/json")
+        if p == "/Lwr/":
+            return self._send(200, (
+                "<html><head><title>Lwr</title></head><body>"
+                '<script src="/Lwr/webruntime/view/abcdef/prod/en-US/home_view">'
+                "</script></body></html>"), "text/html")
         if re.match(r"^/[^/]+/$", p):
             prefix = p.strip("/")
             return self._send(200, f"""<html><head><title>{prefix}</title></head>
@@ -74,6 +87,23 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(n).decode()
+        path = self.path.split("?")[0]
+
+        # LWR Apex bridge - records what probe_reads actually invoked.
+        if path.endswith("/webruntime/api/apex/execute"):
+            try:
+                payload = json.loads(raw)
+            except Exception:  # noqa: BLE001
+                payload = {}
+            getattr(self.server, "probes", []).append({
+                "class": payload.get("classname"),
+                "method": payload.get("method"),
+                "params": payload.get("params"),
+            })
+            return self._send(200, json.dumps(
+                {"returnValue": {"ok": True,
+                                 "method": payload.get("method")}}))
+
         form = parse_qs(raw)
         msg = form.get("message", ["{}"])[0]
         try:
@@ -84,6 +114,12 @@ class H(BaseHTTPRequestHandler):
         params = action.get("params", {})
 
         if desc.endswith("getConfigData"):
+            if path.startswith("/Junk"):
+                return self._send(200, "not json", "text/plain")
+            if path.startswith("/Lwr"):
+                return self._send(200, json.dumps(
+                    {"actions": [{"id": "1;a", "state": "ERROR",
+                                  "message": "not a community"}]}))
             rv = {"siteURLPrefix": "/" + self.path.strip("/").split("/")[0],
                   "currentNetworkId": "0DB000000000001",
                   "defaultOrgDomain": "mock.my.salesforce.com",
@@ -142,7 +178,9 @@ class H(BaseHTTPRequestHandler):
 
 def make_server(port: int = 0) -> ThreadingHTTPServer:
     """Bind a mock server; port 0 picks a free port."""
-    return ThreadingHTTPServer(("127.0.0.1", port), H)
+    srv = ThreadingHTTPServer(("127.0.0.1", port), H)
+    srv.probes = []  # type: ignore[attr-defined]
+    return srv
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ import csv
 import json
 from pathlib import Path
 
+from .apex import ORACLE_KNOWN_STATES
 from .client import Run
 
 VERDICTS = {"n", "0", "not_in_schema", "no_access", "error"}
@@ -168,6 +169,19 @@ def findings(run: Run) -> list[dict]:
                         "detail": ", ".join(
                             f"{m.cls}.{m.method}" for m in write_methods[:12])})
 
+        oracle = p.access.get("class_oracle") or {}
+        if isinstance(oracle, dict):
+            unknown = sorted(c for c, s in oracle.items()
+                             if s not in ORACLE_KNOWN_STATES)
+            if unknown:
+                out.append({"rule": "ORACLE_UNKNOWN_RESPONSE",
+                            "severity": "Medium", "where": p.key,
+                            "count": len(unknown),
+                            "detail": "non-definitive oracle result for: "
+                                      + ", ".join(
+                                          f"{c}={oracle[c]}"
+                                          for c in unknown[:12])})
+
         if p.tech == "lwr" and p.access.get("lwr_bridge") == "live":
             out.append({"rule": "LWR_BRIDGE", "severity": "Info",
                         "where": p.key,
@@ -193,6 +207,8 @@ def completeness(run: Run) -> list[str]:
     bad: list[str] = []
     if not run.prefixes:
         bad.append("no prefixes processed")
+    if any(n.startswith("budget exhausted") for n in run.notes):
+        bad.append("request budget exhausted: run truncated")
     for p in run.prefixes:
         if p.tech in ("", "unknown"):
             bad.append(f"{p.key}: no tech verdict")

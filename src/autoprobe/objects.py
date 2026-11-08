@@ -90,6 +90,51 @@ def site_map(f: Fetcher, prefix: str, out: PrefixInfo) -> list[str]:
     return sorted(ordered, key=rank)
 
 
+def _error_target(err: dict) -> str:
+    """Object named by a GraphQL error's structured `paths`, if any."""
+    paths = err.get("paths") or []
+    if isinstance(paths, str):
+        paths = [paths]
+    if (isinstance(paths, (list, tuple)) and paths
+            and all(isinstance(p, str) for p in paths)):
+        paths = [paths]          # a single path, not a list of paths
+    for path in paths:
+        if isinstance(path, (list, tuple)):
+            parts = [str(p) for p in path]
+        elif isinstance(path, str):
+            parts = [p for p in re.split(r"[./]", path) if p]
+        else:
+            continue
+        if "query" in parts:
+            i = parts.index("query")
+            if i + 1 < len(parts):
+                return parts[i + 1]
+    return ""
+
+
+def _errors_for_object(errs: list, obj: str) -> list:
+    """Attribute errors by `paths` first, then by a word-boundary text match.
+
+    Substring matching alone confuses `Note` with `ContentNote` and `Case` with
+    `CaseComment`; a structured path always wins over message text.
+    """
+    structured: list = []
+    textual: list = []
+    pattern = re.compile(
+        rf"(?<![A-Za-z0-9_]){re.escape(obj)}(?![A-Za-z0-9_])")
+    for err in errs:
+        if not isinstance(err, dict):
+            continue
+        target = _error_target(err)
+        if target:
+            if target == obj:
+                structured.append(err)
+            continue
+        if pattern.search(str(err.get("message", ""))):
+            textual.append(err)
+    return structured or textual
+
+
 def counts(f: Fetcher, prefix: str, objects: list[str], out: PrefixInfo,
            max_objects: int = 60) -> None:
     priority = [o for o in ("ContentDocument", "ContentVersion", "Attachment")
@@ -115,8 +160,7 @@ def counts(f: Fetcher, prefix: str, objects: list[str], out: PrefixInfo,
                 c = node["totalCount"]
                 out.objects[o] = Verdict(o, "n" if c > 0 else "0", count=c)
                 continue
-            obj_errs = [e for e in errs
-                        if o in str(e.get("message", ""))]
+            obj_errs = _errors_for_object(errs, o)
             msg = " ".join(str(e.get("message", "")) for e in obj_errs)
             if obj_errs and "FieldUndefined" in msg:
                 out.objects[o] = Verdict(o, "not_in_schema", note="FieldUndefined")
