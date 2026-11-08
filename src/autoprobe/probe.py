@@ -1,0 +1,102 @@
+"""Prefix classification and access-path probing (standalone)."""
+from __future__ import annotations
+
+import json
+import re
+
+from .core import BudgetExceeded, Fetcher, PrefixInfo, short
+
+CONFIG_DESC = ("serviceComponent://ui.force.components.controllers.hostConfig."
+               "HostConfigController/ACTION$getConfigData")
+LWR_BRIDGE = "/webruntime/api/apex/execute"
+LWR_DATA = "/webruntime/api/data/v64.0/"
+FALLBACK_AURA = "/aura"
+
+
+def parse_aura(resp) -> tuple[dict, str]:
+    """Return (returnValue, raw body)."""
+    body = getattr(resp, "body", "") or ""
+    try:
+        payload = json.loads(body)
+    except Exception:  # noqa: BLE001
+        return {}, body
+    acts = payload.get("actions") or []
+    if acts and isinstance(acts[0], dict):
+        rv = acts[0].get("returnValue")
+        return (rv if isinstance(rv, dict) else {}), body
+    return {}, body
+
+
+def classify(f: Fetcher, host: str, prefix: str, out: PrefixInfo) -> None:
+    base = f.url(prefix)
+    
+    home = f.get(base + "/", save=f"home-{host.split('.')[0]}-{prefix.strip('/') or 'root'}.html")
+    body = home.body or ""
+    out.status = home.status
+    m = re.search(r"<title[^>]*>(.*?)</title>", body, re.I | re.S)
+    out.title = (m.group(1).strip()[:120] if m else "")
+
+    is_lwr = "/webruntime/" in body or "lwrjs" in body or "webruntime-app" in body
+    is_vf = "vforcesite" in body
+
+    # Aura
+    try:
+        resp = f.config(prefix)
+        val, raw = parse_aura(resp)
+        if val.get("siteURLPrefix") is not None:
+            out.tech = "aura"
+            out.site_prefix = val.get("siteURLPrefix", "")
+            out.network = val.get("currentNetworkId", "")
+            out.org = val.get("defaultOrgDomain", "")
+            out.access["aura_getConfigData"] = "SUCCESS"
+            return
+        if "invalidSession" in raw:
+            out.tech = "denied"
+            out.access["aura_getConfigData"] = "invalidSession"
+            return
+        out.access["aura_getConfigData"] = short(raw, 160)
+    except BudgetExceeded:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        out.access["aura_getConfigData"] = type(exc).__name__
+
+    # LWR bridge
+    try:
+        br = f.get(base + LWR_BRIDGE,
+                   save=f"lwr-{host.split('.')[0]}-{prefix.strip('/') or 'root'}.json")
+        b = br.body or ""
+        if br.status == 400 and "JSONObject" in b:
+            out.tech = "lwr"
+            out.access["lwr_bridge"] = "live"
+        else:
+            out.access["lwr_bridge"] = f"status={br.status} {short(b, 80)}"
+    except Exception as exc:  # noqa: BLE001
+        out.access["lwr_bridge"] = type(exc).__name__
+
+    if out.tech == "lwr":
+        try:
+            r = f.get(base + LWR_DATA)
+            out.access["lwr_data"] = f"status={r.status} {short(r.body or '', 60)}"
+        except Exception as exc:  # noqa: BLE001
+            out.access["lwr_data"] = type(exc).__name__
+        return
+
+    if is_lwr:
+        out.tech = "lwr"
+        return
+
+    for path in ("/services/apexrest/", "/apex/"):
+        try:
+            r = f.get(base + path)
+            out.access[f"path{path}"] = f"status={r.status} {short(r.body or '', 60)}"
+        except Exception as exc:  # noqa: BLE001
+            out.access[f"path{path}"] = type(exc).__name__
+
+    if is_vf:
+        out.tech = "vf"
+    elif home.status in (301, 302):
+        out.tech = "denied"
+    elif home.status == 404:
+        out.tech = "dead"
+    else:
+        out.tech = "non_sf"

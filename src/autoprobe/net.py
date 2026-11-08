@@ -1,0 +1,156 @@
+"""Standalone HTTP transport, stdlib only.
+
+Features: proxy, TLS-verify toggle, timeout, token-bucket rate limit, hard
+request budget, optional host allow-list, evidence JSONL, dry-run.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import ssl
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import urlparse
+
+
+class BudgetExceeded(RuntimeError):
+    pass
+
+
+class HostNotAllowed(RuntimeError):
+    pass
+
+
+@dataclass
+class Resp:
+    status: int
+    headers: dict
+    body: str
+    url: str
+    error: str = ""
+
+
+class Transport:
+    def __init__(self, *, proxy: str | None = None, insecure: bool = False,
+                 timeout: int = 20, rate: float = 5.0, budget: int = 500,
+                 dry_run: bool = False, out: Path | None = None,
+                 allow_hosts: set[str] | None = None,
+                 user_agent: str = "sfdc-autoprobe/1.0"):
+        self.timeout = timeout
+        self.rate = rate
+        self.budget = budget
+        self.dry_run = dry_run
+        self.out = out
+        self.allow_hosts = allow_hosts
+        self.ua = user_agent
+        self.sent = 0
+        self._last = 0.0
+        self.log: list[dict] = []
+
+        handlers = []
+        if proxy:
+            handlers.append(urllib.request.ProxyHandler(
+                {"http": proxy, "https": proxy}))
+        else:
+            handlers.append(urllib.request.ProxyHandler({}))
+        ctx = ssl.create_default_context()
+        if insecure:
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        handlers.append(urllib.request.HTTPSHandler(context=ctx))
+        self.opener = urllib.request.build_opener(*handlers)
+        if out:
+            (out / "raw").mkdir(parents=True, exist_ok=True)
+
+    # -- guards -----------------------------------------------------------
+    def _check_host(self, url: str) -> None:
+        host = urlparse(url).hostname or ""
+        if self.allow_hosts and host not in self.allow_hosts:
+            raise HostNotAllowed(f"{host} not in --scope allow-list")
+
+    def _throttle(self) -> None:
+        if self.rate > 0:
+            gap = 1.0 / self.rate
+            wait = gap - (time.monotonic() - self._last)
+            if wait > 0:
+                time.sleep(wait)
+        self._last = time.monotonic()
+
+    def _gate(self, url: str) -> None:
+        self._check_host(url)
+        if self.sent >= self.budget:
+            raise BudgetExceeded(f"budget {self.budget} exhausted")
+        self._throttle()
+        self.sent += 1
+
+    # -- requests ---------------------------------------------------------
+    def request(self, method: str, url: str, *, data: bytes | None = None,
+                headers: dict | None = None, follow: bool = False) -> Resp:
+        self._gate(url)
+        hdrs = {"User-Agent": self.ua, "Accept": "*/*"}
+        hdrs.update(headers or {})
+
+        if self.dry_run:
+            resp = Resp(0, {}, "", url, "dry-run")
+            self._record(method, url, resp)
+            return resp
+
+        req = urllib.request.Request(url, data=data, headers=hdrs,
+                                     method=method)
+        try:
+            with self.opener.open(req, timeout=self.timeout) as r:
+                raw = r.read(8_000_000)
+                body = raw.decode("utf-8", errors="replace")
+                resp = Resp(r.status, dict(r.headers), body, url)
+        except urllib.error.HTTPError as exc:
+            raw = exc.read(8_000_000)
+            resp = Resp(exc.code, dict(exc.headers or {}),
+                        raw.decode("utf-8", errors="replace"), url)
+        except Exception as exc:  # noqa: BLE001
+            resp = Resp(0, {}, "", url, f"{type(exc).__name__}: {exc}")
+        self._record(method, url, resp)
+        return resp
+
+    def get(self, url: str, **kw) -> Resp:
+        return self.request("GET", url, **kw)
+
+    def post_form(self, url: str, fields: dict[str, str]) -> Resp:
+        from urllib.parse import urlencode
+        return self.request(
+            "POST", url, data=urlencode(fields).encode(),
+            headers={"Content-Type":
+                     "application/x-www-form-urlencoded; charset=UTF-8"})
+
+    def post_json(self, url: str, payload: dict) -> Resp:
+        return self.request(
+            "POST", url, data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json",
+                     "Accept": "application/json"})
+
+    # -- evidence ---------------------------------------------------------
+    def _record(self, method: str, url: str, resp: Resp) -> None:
+        rec = {
+            "n": self.sent, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                                time.gmtime()),
+            "method": method, "url": url, "status": resp.status,
+            "bytes": len(resp.body or ""),
+            "sha1": hashlib.sha1((resp.body or "").encode()).hexdigest()
+            if resp.body else "",
+            "error": resp.error,
+        }
+        self.log.append(rec)
+        if self.out:
+            with (self.out / "evidence.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec) + "\n")
+
+    def save(self, name: str, body: str) -> None:
+        if self.out and body:
+            (self.out / "raw" / name).write_text(body, encoding="utf-8",
+                                                 errors="replace")
+
+    def save_bytes(self, name: str, data: bytes) -> None:
+        if self.out and data:
+            (self.out / "raw" / name).write_bytes(data)
