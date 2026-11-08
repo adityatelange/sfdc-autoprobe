@@ -29,12 +29,33 @@ def parse_aura(resp) -> tuple[dict, str]:
 
 def classify(f: Fetcher, host: str, prefix: str, out: PrefixInfo) -> None:
     base = f.url(prefix)
-    
-    home = f.get(base + "/", save=f"home-{host.split('.')[0]}-{prefix.strip('/') or 'root'}.html")
+
+    home = f.page(prefix)
     body = home.body or ""
     out.status = home.status
+    out.access["fwuid"] = getattr(f, "fwuid", "")
+    out.access["context_loaded"] = bool(getattr(f, "loaded", {}))
+    app_js = getattr(f, "app_js_urls", [])
+    if app_js:
+        out.access["app_js"] = app_js[:3]
     m = re.search(r"<title[^>]*>(.*?)</title>", body, re.I | re.S)
     out.title = (m.group(1).strip()[:120] if m else "")
+    if body:
+        f.t.save(f"home-{host.split('.')[0]}-"
+                 f"{prefix.strip('/') or 'root'}.html", body)
+
+    login_gate = (home.status in (401, 403)
+                  or "CommunityLoginPage" in body
+                  or "redirectOnLoad" in body
+                  or "/s/login?ec=302" in body)
+    if login_gate:
+        out.tech = "denied"
+        out.access["login_gate"] = "true"
+        return
+    if out.title.lower() in ("page not found", "404 not found") \
+            or "pageNotFound.html" in body:
+        out.tech = "dead"
+        return
 
     is_lwr = "/webruntime/" in body or "lwrjs" in body or "webruntime-app" in body
     is_vf = "vforcesite" in body

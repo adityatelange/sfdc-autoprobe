@@ -49,6 +49,7 @@ class Transport:
         self.allow_hosts = allow_hosts
         self.ua = user_agent
         self.cookie = cookie
+        self.cookies: dict[str, str] = {}
         self.sent = 0
         self._last = 0.0
         self.log: list[dict] = []
@@ -89,10 +90,35 @@ class Transport:
         self._throttle()
         self.sent += 1
 
+    def _cookie_header(self) -> str:
+        parts = [f"{k}={v}" for k, v in self.cookies.items()]
+        for part in (self.cookie or "").split(";"):
+            part = part.strip()
+            if "=" in part:
+                name = part.split("=", 1)[0]
+                parts = [p for p in parts if not p.startswith(name + "=")]
+                parts.append(part)
+        return "; ".join(parts)
+
+    def _store_cookies(self, headers) -> None:
+        if not headers:
+            return
+        try:
+            values = headers.get_all("Set-Cookie") or []
+        except Exception:  # noqa: BLE001
+            values = []
+        for value in values:
+            first = value.split(";", 1)[0].strip()
+            if "=" in first:
+                name, val = first.split("=", 1)
+                if name:
+                    self.cookies[name] = val
+
     def _headers(self, headers: dict | None = None) -> dict:
         hdrs = {"User-Agent": self.ua, "Accept": "*/*"}
-        if self.cookie:
-            hdrs["Cookie"] = self.cookie
+        cookie = self._cookie_header()
+        if cookie:
+            hdrs["Cookie"] = cookie
         hdrs.update(headers or {})
         return hdrs
 
@@ -112,10 +138,12 @@ class Transport:
         try:
             with self.opener.open(req, timeout=self.timeout) as r:
                 raw = r.read(8_000_000)
+                self._store_cookies(r.headers)
                 body = raw.decode("utf-8", errors="replace")
                 resp = Resp(r.status, dict(r.headers), body, url)
         except urllib.error.HTTPError as exc:
             raw = exc.read(8_000_000)
+            self._store_cookies(exc.headers)
             resp = Resp(exc.code, dict(exc.headers or {}),
                         raw.decode("utf-8", errors="replace"), url)
         except Exception as exc:  # noqa: BLE001
@@ -138,9 +166,11 @@ class Transport:
         try:
             with self.opener.open(req, timeout=self.timeout) as r:
                 raw = r.read(max_bytes)
+                self._store_cookies(r.headers)
                 resp = Resp(r.status, dict(r.headers), "", url, raw=raw)
         except urllib.error.HTTPError as exc:
             raw = exc.read(max_bytes)
+            self._store_cookies(exc.headers)
             resp = Resp(exc.code, dict(exc.headers or {}), "", url, raw=raw)
         except Exception as exc:  # noqa: BLE001
             resp = Resp(0, {}, "", url, f"{type(exc).__name__}: {exc}")

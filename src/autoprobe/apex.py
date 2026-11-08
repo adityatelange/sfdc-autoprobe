@@ -7,7 +7,8 @@ import re
 from .aura import (acquire_via_pageloader, from_components, from_defs,
                    is_success)
 from .client import (BudgetExceeded, Fetcher, HostNotAllowed, MethodInfo,
-                     PrefixInfo, classify_method, short, split_apex_class)
+                     PrefixInfo, classify_method, short, site_root,
+                     split_apex_class)
 from .discovery import lwr_views
 from .classify import LWR_BRIDGE
 
@@ -107,11 +108,14 @@ def _lwr(f: Fetcher, host: str, prefix: str, out: PrefixInfo) -> None:
 
 def _aura_descriptors(f: Fetcher, host: str, prefix: str, out: PrefixInfo) -> None:
     texts = []
-    for path in (f"{prefix.strip('/')}/s/bootstrap.js",
-                 f"{prefix.strip('/')}/s/sfsites/l/x/app.js",
-                 f"{prefix.strip('/')}/"):
+    page = f.page(prefix)
+    if page.body:
+        texts.append(page.body)
+    paths = [site_root(prefix) + "bootstrap.js"] + list(f.app_js_urls)
+    for path in paths:
+        url = path if path.startswith(("http://", "https://")) else f.url(path)
         try:
-            r = f.get(f.url("/" + path.lstrip("/")))
+            r = f.get(url)
             if r.status == 200 and r.body:
                 texts.append(r.body)
         except Exception:  # noqa: BLE001

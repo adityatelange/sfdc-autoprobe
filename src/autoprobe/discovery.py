@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from urllib.parse import urljoin, urlparse
 
-from .client import Fetcher
+from .client import Fetcher, site_root
 
 SITEMAP_RE = re.compile(r"^\s*Sitemap:\s*(\S+)", re.I | re.M)
 LOC_RE = re.compile(r"<loc>\s*([^<\s]+)\s*</loc>", re.I)
@@ -84,8 +84,10 @@ def from_page(f: Fetcher, host: str, prefix: str) -> dict:
     """Page-level hints: sibling prefixes, aura/LWR routes, CSP hosts."""
     out = {"prefixes": [], "routes": [], "csp_hosts": []}
     try:
-        r = f.get(f.url(prefix + "/"),
-                  save=f"home-{host.split('.')[0]}-{prefix.strip('/') or 'root'}.html")
+        r = f.page(prefix)
+        if r.body:
+            f.t.save(f"home-{host.split('.')[0]}-"
+                     f"{prefix.strip('/') or 'root'}.html", r.body)
     except Exception:
         return out
     body = r.body or ""
@@ -109,10 +111,12 @@ def from_page(f: Fetcher, host: str, prefix: str) -> dict:
 def bootstrap_routes(f: Fetcher, host: str, prefix: str) -> list[str]:
     """Routes declared in the site bootstrap bundle (Aura or LWR)."""
     routes: set[str] = set()
-    for path in (f"/{prefix.strip('/')}/s/bootstrap.js",
-                 f"/{prefix.strip('/')}/s/sfsites/l/x/app.js"):
+    f.page(prefix)
+    paths = [site_root(prefix) + "bootstrap.js"] + list(f.app_js_urls)
+    for path in paths:
+        url = path if path.startswith(("http://", "https://")) else f.url(path)
         try:
-            r = f.get(f.url(path))
+            r = f.get(url)
         except Exception:
             continue
         if r.status != 200 or not r.body:

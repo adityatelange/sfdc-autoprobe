@@ -43,12 +43,16 @@ def is_success(body: str) -> bool:
 def base_uri(f: Fetcher, host: str, prefix: str) -> str:
     """Find the auraCmpDef base query string in the site's app bundle."""
     try:
-        page = f.get(f.url(prefix + "/"))
+        page = f.page(prefix)
     except Exception:  # noqa: BLE001
         return ""
-    srcs = [s for s in re.findall(r'<script[^>]+src="([^"]+)"', page.body or "")
+    srcs = [s for s in re.findall(r'<script[^>]+src="([^"]+)"',
+                                  page.body or "")
             if "/s/sfsites/l/" in s]
-    for src in srcs[:6]:
+    for s in getattr(f, "app_js_urls", []):
+        if s not in srcs:
+            srcs.append(s)
+    for src in srcs[:8]:
         url = src if src.startswith("http") else f.url(src)
         try:
             js = f.get(url).body or ""
@@ -218,7 +222,7 @@ def routes_from_router(f: Fetcher, prefix: str) -> dict:
 
 
 def acquire_via_pageloader(f: Fetcher, host: str, prefix: str,
-                           out: PrefixInfo, max_routes: int = 3) -> None:
+                           out: PrefixInfo, max_routes: int = 4) -> None:
     """Try to make the server render a page and hand back its componentDefs.
 
     Records the route table either way; pageLoader is best-effort because on
@@ -232,7 +236,15 @@ def acquire_via_pageloader(f: Fetcher, host: str, prefix: str,
                                       "view_uddid", "event", "is_public",
                                       "themeLayoutType")}
             for p, v in list(routes.items())[:20]}
-    for path, meta in list(routes.items())[:max_routes]:
+    page_defs: list[str] = []
+
+    def route_rank(item: tuple[str, dict]) -> tuple:
+        path, meta = item
+        dynamic = 1 if ":" in path else 0
+        public = 0 if str(meta.get("is_public", "")).lower() == "true" else 1
+        return (0 if path == "/" else 1, dynamic, public, path)
+
+    for path, meta in sorted(routes.items(), key=route_rank)[:max_routes]:
         view_uuid = meta.get("view_uuid")
         route_id = meta.get("id")
         if not view_uuid or not route_id:
@@ -267,8 +279,16 @@ def acquire_via_pageloader(f: Fetcher, host: str, prefix: str,
             continue
         defs = DEF_URI_RE.findall(body)
         if defs:
-            out.access.setdefault("pageloader_defs", {})[path] = defs[:5]
+            out.access.setdefault("pageloader_defs", {})[path] = defs[:8]
+        for d in defs:
+            if d.startswith(("sitelayout://", "component://", "markup://c:")) \
+                    and d not in page_defs:
+                page_defs.append(d)
         out.methods.extend(parse(body, source="pageloader"))
+    if page_defs and not any(m.method for m in out.methods):
+        # Fall back to the _def ids only when pageLoader itself yielded no
+        # real methods (some sites still refuse auraCmpDef for these ids).
+        from_defs(f, host, prefix, out, page_defs[:8])
     if out.methods:
         seen, deduped = set(), []
         for m in out.methods:

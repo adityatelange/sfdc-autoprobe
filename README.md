@@ -103,27 +103,24 @@ For zero record data:
 `--counts-only` still reads `ContentVersion` metadata (names and sizes) but never
 requests the body.
 
-## Why Aura needs one captured HAR (and cannot be fully automatic)
+## Aura component definitions - automatic on tested sites
 
-Three facts, verified on the live sites:
+`siteforce:routerInitializer` returns the route table. `pageLoader`, called
+with the correct attributes (`viewId` = route `id`, `params.viewid` = the
+route `view_uuid`, `hasAttrVaringCmps:false`, `priority:"0"`, and
+`aura.context.uad:false`), returns the page's component definitions. The tool
+prioritizes `/` and other non-dynamic public routes, parses the response, and
+only falls back to `_def` ids if that yields no methods.
 
-1. **The route table is reachable.** `siteforce:routerInitializer` returns 13
-   routes with `view_uuid`, `event`, `themeLayoutType`, `is_public`.
-2. **`pageLoader` was refused with the original attribute shape.** The request
-   has since been corrected against public research: `viewId` is the route
-   `id` (not `view_uuid`), `params.viewid` is the view UUID, and
-   `hasAttrVaringCmps:false` plus `priority:"0"` are required (with
-   `aura.context.uad:false`). The tool now sends that shape automatically.
-3. **The page def id is browser-issued.** The site only serves
-   `auraCmpDef` for `sitelayout://siteforce-generatedpage-<uuid>.c<N>`, and the
-   `<N>` is minted at render time. 80 combinations (`<uuid>.c1…c60` across both
-   route UUIDs) plus 4 descriptor variants all returned
-   `componentDefLoaderError`.
+Bundle discovery reads the real `auraFW/javascript/<fwuid>` and
+`/s/sfsites/l/.../app.js` URLs from the page `Link` header/HTML, reuses the
+loaded app id, and replays the `renderCtx` cookie. It no longer guesses
+`/s/sfsites/l/x/app.js` (which returns HTTP 400).
 
-Consequence: **LWR is fully automatic; a captured Aura def remains the
-guaranteed path.** Without one an Aura prefix may report only 3 framework
-references; with one the same run reports the real surface. If the corrected
-`pageLoader` shape succeeds on a site, no capture is needed there.
+A live check confirmed the full method list with no capture -
+
+Some sites still refuse `auraCmpDef` for the generated `_def` id. For those, a
+browser capture remains the guaranteed fallback.
 
 Capture once (browser → DevTools → Network → save HAR on the page load), then:
 
@@ -217,7 +214,7 @@ with exit `2` before sending anything.
 
 ```bash
 uv run python tests/test_smoke.py      # 40 checks, local mock, no external traffic
-uv run python tests/test_units.py      # 108 checks, no network
+uv run python tests/test_units.py      # 119 checks, no network
 ```
 
 ## Layout
@@ -242,7 +239,7 @@ autoprobe/                 the scanner (this package)
 └── tests/
     ├── mock_server.py     local Experience Cloud mock
     ├── test_smoke.py      40 end-to-end checks, no external traffic
-    └── test_units.py      108 unit checks, no network
+    └── test_units.py      119 unit checks, no network
 ├── legacy/                    older one-off scripts, not part of the package
 └── bin/                       shared venv (python, uv tooling)
 ```

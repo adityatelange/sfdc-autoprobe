@@ -7,6 +7,7 @@ from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from .http import HostNotAllowed, Transport, BudgetExceeded  # re-export
 
@@ -14,6 +15,21 @@ AURA_PATH = "/s/sfsites/aura"
 CONFIG_DESC = ("serviceComponent://ui.force.components.controllers.hostConfig."
                "HostConfigController/ACTION$getConfigData")
 COMMUNITY_APP = "siteforce:communityApp"
+
+AURA_FW_RE = re.compile(r"/s/sfsites/auraFW/javascript/([A-Za-z0-9_.-]{10,})/")
+APP_JS_RE = re.compile(r"/s/sfsites/l/[^\"'<>;\s]+/(?:app|appcore)\.js[^\"'<>;\s]*")
+CONTEXT_URL_RE = re.compile(
+    r"/s/sfsites/l/([^\"'<>;\s]+)/app(?:core)?\.js")
+
+
+def site_root(prefix: str) -> str:
+    """Experience-site root for a prefix: `/Foo` -> `/Foo/s/`, `` -> `/s/`."""
+    p = (prefix or "").rstrip("/")
+    if not p:
+        return "/s/"
+    if p.endswith("/s"):
+        return p + "/"
+    return p + "/s/"
 
 
 def now() -> str:
@@ -79,9 +95,10 @@ class Run:
         }
 
 
-def aura_context(fwuid: str = "x") -> dict:
+def aura_context(fwuid: str = "x", loaded: dict | None = None) -> dict:
     return {"mode": "PROD", "fwuid": fwuid, "app": COMMUNITY_APP,
-            "loaded": {}, "dn": [], "globals": {}, "uad": False}
+            "loaded": dict(loaded or {}), "dn": [], "globals": {},
+            "uad": False}
 
 
 class Fetcher:
@@ -98,7 +115,10 @@ class Fetcher:
         self.scheme = scheme
         self.host = ""
         self.fwuid = "x"
+        self.loaded: dict = {}
+        self.app_js_urls: list[str] = []
         self._config: dict[str, Any] = {}
+        self._get_cache: dict[str, Any] = {}
 
     def bind(self, host: str) -> None:
         self.host = host
@@ -107,11 +127,69 @@ class Fetcher:
         return f"{self.scheme}://{self.host}{path}"
 
     # -- raw ---------------------------------------------------------------
-    def get(self, url: str, *, save: str = "", follow: bool = False):
-        resp = self.t.get(url)
+    def get(self, url: str, *, save: str = "", follow: bool = False,
+            cache: bool = True):
+        if cache and url in self._get_cache:
+            resp = self._get_cache[url]
+        else:
+            resp = self.t.get(url)
+            if cache:
+                self._get_cache[url] = resp
         if save:
             self.t.save(save, resp.body)
         return resp
+
+    def page(self, prefix: str):
+        """Fetch the site page, falling back to `/prefix/` for non-LWR sites."""
+        root = site_root(prefix)
+        resp = self.get(self.url(root))
+        if resp.status in (404, 410):
+            alt = self.get(self.url((prefix.rstrip("/") or "") + "/"))
+            if alt.status < 400:
+                resp = alt
+        self.note_page(prefix, resp)
+        return resp
+
+    def note_page(self, prefix: str, resp) -> None:
+        """Harvest fwuid, app.js URLs and the loaded-app context from a page."""
+        body = getattr(resp, "body", "") or ""
+        headers = getattr(resp, "headers", {}) or {}
+        link = ""
+        for k, v in headers.items():
+            if str(k).lower() == "link" and isinstance(v, str):
+                link = v
+                break
+        text = link + "\n" + body
+        m = AURA_FW_RE.search(text)
+        if m:
+            self.fwuid = m.group(1)
+        urls: list[str] = []
+        for m in APP_JS_RE.finditer(text):
+            u = m.group(0)
+            if u not in urls:
+                urls.append(u)
+        for m in CONTEXT_URL_RE.finditer(text):
+            try:
+                ctx = json.loads(unquote(m.group(1)))
+            except Exception:  # noqa: BLE001
+                continue
+            if isinstance(ctx, dict):
+                if isinstance(ctx.get("fwuid"), str) and ctx["fwuid"]:
+                    self.fwuid = ctx["fwuid"]
+                if isinstance(ctx.get("loaded"), dict):
+                    self.loaded = ctx["loaded"]
+        m = re.search(r'"fwuid"\s*:\s*"([A-Za-z0-9_.-]{10,})"', body)
+        if m:
+            self.fwuid = m.group(1)
+        m = re.search(r'"loaded"\s*:\s*(\{[^{}]{0,500}\})', body)
+        if m:
+            try:
+                loaded = json.loads(m.group(1))
+                if isinstance(loaded, dict):
+                    self.loaded = loaded
+            except Exception:  # noqa: BLE001
+                pass
+        self.app_js_urls = urls[:10]
 
     def post_form(self, url: str, fields: dict[str, str], *, save: str = ""):
         resp = self.t.post_form(url, fields)
@@ -121,25 +199,29 @@ class Fetcher:
 
     # -- aura --------------------------------------------------------------
     def harvest_fwuid(self, prefix: str) -> str:
-        """Find the real fwuid in the page or its bootstrap bundle."""
+        """Find the real fwuid from the page, Link header or app bundle."""
         pat = re.compile(r'fwuid["\']?\s*[:=]\s*["\']([A-Za-z0-9_-]{15,})')
-        fw_path = re.compile(r'/s/sfsites/auraFW/javascript/([A-Za-z0-9_.-]{15,})/')
-        for path in (prefix + "/", f"{prefix}/s/bootstrap.js",
-                     f"{prefix}/s/sfsites/l/x/app.js"):
+        page = self.page(prefix)
+        if self.fwuid != "x":
+            return self.fwuid
+        for path in ([site_root(prefix) + "bootstrap.js"]
+                     + list(self.app_js_urls)):
             try:
-                r = self.get(self.url(path))
-            except Exception:
+                r = self.get(path if path.startswith("http") else self.url(path))
+            except Exception:  # noqa: BLE001
                 continue
+            self.note_page(prefix, r)
             body = r.body or ""
-            m = fw_path.search(body) or pat.search(body)
+            m = AURA_FW_RE.search(body) or pat.search(body)
             if m:
-                return m.group(1)
-        return ""
+                self.fwuid = m.group(1)
+                return self.fwuid
+        return "" if self.fwuid == "x" else self.fwuid
 
     def _aura_post(self, url: str, message: dict, fwuid: str) -> Any:
         return self.post_form(url, {
             "message": json.dumps(message),
-            "aura.context": json.dumps(aura_context(fwuid)),
+            "aura.context": json.dumps(aura_context(fwuid, self.loaded)),
             "aura.token": self.token,
         })
 
@@ -171,10 +253,12 @@ class Fetcher:
     def config(self, prefix: str) -> Any:
         """getConfigData, cached per prefix (the response is multi-MB)."""
         if prefix not in self._config:
+            if self.fwuid == "x" and not self.loaded:
+                self.page(prefix)
             self._config[prefix] = self.aura(prefix, CONFIG_DESC, {})
         return self._config[prefix]
 
-    def gql(self, prefix: str, query: str, *, fwuid: str = "x") -> dict:
+    def gql(self, prefix: str, query: str, *, fwuid: str | None = None) -> dict:
         """executeGraphQL; returns {'data':..., 'errors':[...]} or {}."""
         resp = self.aura(
             prefix, "aura://RecordUiController/ACTION$executeGraphQL",

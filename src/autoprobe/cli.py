@@ -249,6 +249,8 @@ def main() -> int:
         for prefix in prefixes:
             f.bind(seed_host)
             p = PrefixInfo(host=seed_host, prefix=prefix)
+            # Keep the partial record even if classify hits the budget cap.
+            run.prefixes.append(p)
             try:
                 classify(f, seed_host, prefix, p)
             except BudgetExceeded:
@@ -256,8 +258,8 @@ def main() -> int:
             except Exception as exc:  # noqa: BLE001
                 p.tech = "error"
                 p.errors.append(f"classify: {type(exc).__name__}: {exc}")
-            print(f"[{prefix or '/'}] tech={p.tech} {p.org or ''}", flush=True)
-            run.prefixes.append(p)
+            print(f"[/{prefix.strip('/')}] tech={p.tech} {p.org or ''}",
+                  flush=True)
 
             if p.tech == "aura":
                 try:

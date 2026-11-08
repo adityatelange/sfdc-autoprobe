@@ -11,6 +11,7 @@ import sys
 import tempfile
 import urllib.request
 from pathlib import Path
+from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -22,7 +23,9 @@ from autoprobe.classify import parse_aura  # noqa: E402
 from autoprobe.cli import (non_negative_float, non_negative_int,  # noqa: E402
                            positive_int)
 from autoprobe.client import (Fetcher, MethodInfo, PrefixInfo, Run,  # noqa: E402
-                              Verdict, classify_method, split_apex_class)
+                              Verdict, classify_method, site_root,
+                              split_apex_class)
+from autoprobe.classify import classify  # noqa: E402
 from autoprobe.http import Resp, Transport  # noqa: E402
 from autoprobe.objects import (_errors_for_object, _save_one_body,  # noqa: E402
                                apex_rest, classic_controllers, data_api,
@@ -365,6 +368,71 @@ def test_document_download_fallback() -> int:
     return 5
 
 
+def test_site_root_and_context() -> int:
+    """Site roots normalize and Link/HTML context is harvested correctly."""
+    assert site_root("") == "/s/"
+    assert site_root("/Alpha") == "/Alpha/s/"
+    assert site_root("/Alpha/s") == "/Alpha/s/"
+
+    ctx = quote(json.dumps({
+        "mode": "PROD", "fwuid": "FW1234567890",
+        "loaded": {"APPLICATION@markup://siteforce:communityApp": "abc"}}))
+    link = (f"</s/sfsites/auraFW/javascript/FW1234567890/aura_prod.js>;"
+            f"rel=preload, </s/sfsites/l/{ctx}/app.js?3=>;rel=preload")
+    body = f'<script src="/s/sfsites/l/{ctx}/app.js?3="></script>'
+    with tempfile.TemporaryDirectory() as td:
+        f = Fetcher(Path(td), scheme="http", budget=5, rate=0)
+        f.note_page("/Alpha", Resp(200, {"Link": link}, body, "u"))
+        assert f.fwuid == "FW1234567890", f.fwuid
+        assert f.loaded.get(
+            "APPLICATION@markup://siteforce:communityApp") == "abc"
+        assert any("app.js" in u for u in f.app_js_urls), f.app_js_urls
+    return 6
+
+
+def test_cookie_jar() -> int:
+    """Set-Cookie values are replayed; an explicit --sid still wins."""
+    class H:
+        def get_all(self, name: str):
+            return ["renderCtx=abc; path=/s; secure",
+                    "CookieConsentPolicy=0:1; path=/"]
+
+    t = Transport(budget=5, rate=0)
+    t._store_cookies(H())
+    assert t.cookies["renderCtx"] == "abc"
+    assert "renderCtx=abc" in t._cookie_header()
+    t.cookie = "sid=SID"
+    header = t._cookie_header()
+    assert "sid=SID" in header and "renderCtx=abc" in header, header
+    return 3
+
+
+def test_login_gate() -> int:
+    """A login redirect is classified denied without calling Aura."""
+    class Fake:
+        class T:
+            def save(self, *a, **k):
+                return None
+
+        t = T()
+
+        def url(self, path: str) -> str:
+            return "http://example.test" + path
+
+        def page(self, prefix: str):
+            return Resp(200, {}, "<html><script>redirectOnLoad();"
+                                 "CommunityLoginPage</script></html>", "u")
+
+        def config(self, prefix: str):
+            raise AssertionError("config must not run for a login gate")
+
+    out = PrefixInfo(host="h", prefix="/a")
+    classify(Fake(), "h", "/a", out)  # type: ignore[arg-type]
+    assert out.tech == "denied", out.tech
+    assert out.access.get("login_gate") == "true", out.access
+    return 2
+
+
 def test_debug_mode() -> int:
     """Read the guest debug-mode flag; never issue the enabling write."""
     class Fake:
@@ -568,6 +636,7 @@ def main() -> int:
                test_apex_namespaces, test_probe_namespace, test_data_api,
                test_site_map_sources, test_auth_wiring,
                test_access_paths_extras, test_document_download_fallback,
+               test_site_root_and_context, test_cookie_jar, test_login_gate,
                test_debug_mode, test_set_debug_mode, test_debug_finding):
         n = fn()
         print(f"PASS {fn.__name__} ({n})")
