@@ -27,50 +27,141 @@ MAGIC = {
 }
 
 
-def site_map(f: Fetcher, prefix: str, out: PrefixInfo) -> list[str]:
+def _entity_names(value: dict) -> set[str]:
+    """Object names advertised by a getConfigData/getCurrentApp response.
+
+    Salesforce uses two shapes: an `apiNamesToKeyPrefixes` map, and/or
+    `rootLayoutConfig.attributes.values.appMetadata.supportedEntities`.
+    """
+    out: set[str] = set()
+    if not isinstance(value, dict):
+        return out
+    for key in ("apiNamesToKeyPrefixes", "supportedEntityNamesToKeyPrefixes"):
+        block = value.get(key)
+        if isinstance(block, dict):
+            out.update(k for k in block if isinstance(k, str) and k)
+    for key in ("supportedEntities",):
+        block = value.get(key)
+        if isinstance(block, list):
+            out.update(x for x in block if isinstance(x, str) and x)
+    root = value.get("rootLayoutConfig")
+    if isinstance(root, dict):
+        attrs = root.get("attributes")
+        values = attrs.get("values") if isinstance(attrs, dict) else None
+        app = values.get("appMetadata") if isinstance(values, dict) else None
+        ents = app.get("supportedEntities") if isinstance(app, dict) else None
+        if isinstance(ents, list):
+            out.update(x for x in ents if isinstance(x, str) and x)
+    return out
+
+
+def _entity_definitions(f: Fetcher, prefix: str, out: PrefixInfo,
+                        page_size: int = 200, max_pages: int = 5) -> set[str]:
+    """All EntityDefinition names, paginated (best-effort)."""
+    names: set[str] = set()
+    cursor = ""
+    total = None
+    for page in range(max_pages):
+        after = f', after: "{cursor}"' if cursor else ""
+        q = ("query q { uiapi { query { EntityDefinition(first:%d%s) { "
+             "edges { node { QualifiedApiName { value } } } totalCount "
+             "pageInfo { endCursor hasNextPage } } } } }"
+             % (page_size, after))
+        value = f.gql(prefix, q)
+        block = ((((value or {}).get("data") or {}).get("uiapi") or {})
+                 .get("query") or {}).get("EntityDefinition") or {}
+        if not block and page == 0:
+            # Some UI API versions reject pageInfo; retry the flat query.
+            q = ("query q { uiapi { query { EntityDefinition(first:%d) { "
+                 "edges { node { QualifiedApiName { value } } } totalCount "
+                 "} } } }" % page_size)
+            value = f.gql(prefix, q)
+            block = ((((value or {}).get("data") or {}).get("uiapi") or {})
+                     .get("query") or {}).get("EntityDefinition") or {}
+        if not block:
+            break
+        for e in (block.get("edges") or []):
+            n = ((e.get("node") or {}).get("QualifiedApiName") or {}).get("value")
+            if isinstance(n, str) and n:
+                names.add(n)
+        total = block.get("totalCount", total)
+        info = block.get("pageInfo") or {}
+        if not isinstance(info, dict) or not info.get("hasNextPage"):
+            break
+        cursor = info.get("endCursor") or ""
+        if not cursor:
+            break
+    out.access["entitydefinition_total"] = total
+    return names
+
+
+def site_map(f: Fetcher, prefix: str, out: PrefixInfo,
+             extra_names: list[str] | None = None) -> list[str]:
     names: set[str] = set()
     sources: list[str] = []
+
+    # Target-derived REST types: /services/data/vXX/sobjects
+    data_api(f, prefix, out)
+    rest = [n for n in (out.access.get("data_api_names") or [])
+            if isinstance(n, str) and n]
+    if rest:
+        names.update(rest)
+        sources.append(f"DataAPI+{len(rest)}")
 
     try:
         resp = f.config(prefix)
         val, _ = parse_aura(resp)
-        for k in (val.get("apiNamesToKeyPrefixes") or {}):
-            names.add(k)
-        if names:
-            sources.append("getConfigData")
+        cfg = _entity_names(val)
+        names |= cfg
+        if cfg:
+            sources.append(f"getConfigData+{len(cfg)}")
+    except (BudgetExceeded, HostNotAllowed):
+        raise
     except Exception as exc:  # noqa: BLE001
         out.errors.append(f"map/getConfigData: {type(exc).__name__}")
 
     try:
         resp = f.aura(prefix, "aura://OneController/ACTION$getCurrentApp", {})
         body = getattr(resp, "body", "") or ""
-        for m in re.finditer(r'"([A-Za-z][A-Za-z0-9_]*(?:__c|__mdt))"', body):
-            names.add(m.group(1))
-        if "returnValue" in body and "getCurrentApp" not in sources:
-            sources.append("getCurrentApp")
+        cur: set[str] = set()
+        try:
+            payload = json.loads(body)
+            rv = (payload.get("actions") or [{}])[0].get("returnValue") or {}
+            cur |= _entity_names(rv)
+        except Exception:  # noqa: BLE001
+            pass
+        # Fallback for custom names embedded anywhere in the response.
+        cur |= {m.group(1) for m in
+                re.finditer(r'"([A-Za-z][A-Za-z0-9_]*(?:__c|__mdt))"', body)}
+        names |= cur
+        if cur:
+            sources.append(f"getCurrentApp+{len(cur)}")
+    except (BudgetExceeded, HostNotAllowed):
+        raise
     except Exception as exc:  # noqa: BLE001
         out.errors.append(f"map/getCurrentApp: {type(exc).__name__}")
 
-    # EntityDefinition - catches objects a site map never advertises
+    # EntityDefinition - the schema-wide list, not just custom suffixes.
     try:
-        q = ("query q { uiapi { query { EntityDefinition(first:200) { "
-             "edges { node { QualifiedApiName { value } } } totalCount } } } }")
-        value = f.gql(prefix, q)
-        data = (value or {}).get("data") or {}
-        qblock = (data.get("uiapi") or {}).get("query") or {}
-        block = qblock.get("EntityDefinition") or {}
-        ents = [((e.get("node") or {}).get("QualifiedApiName") or {}).get("value")
-                for e in (block.get("edges") or [])]
-        added = 0
-        for n in ents:
-            if isinstance(n, str) and n.endswith(DATA_SUFFIXES) and n not in names:
-                names.add(n)
-                added += 1
+        ents = _entity_definitions(f, prefix, out)
+        added = ents - names
+        names |= ents
         if added:
-            sources.append(f"EntityDefinition+{added}")
-        out.access["entitydefinition_total"] = block.get("totalCount")
+            sources.append(f"EntityDefinition+{len(added)}")
+    except (BudgetExceeded, HostNotAllowed):
+        raise
     except Exception as exc:  # noqa: BLE001
         out.errors.append(f"map/EntityDefinition: {type(exc).__name__}")
+
+    extra = {n for n in (extra_names or []) if isinstance(n, str) and n}
+    added = extra - names
+    names |= extra
+    if added:
+        sources.append(f"types-file+{len(added)}")
+
+    if not names:
+        names.update(STANDARD_OBJECTS)
+        sources.append("standard-list")
 
     out.map_source = "+".join(sources) or "none"
 
@@ -80,14 +171,14 @@ def site_map(f: Fetcher, prefix: str, out: PrefixInfo) -> list[str]:
             return (1, 0, n)
         if n.endswith("__History"):
             return (1, 1, n)
-        if n.endswith("__c"):
+        if n.endswith(("__c", "__mdt")):
             return (0, n)
         if n.endswith(("__Share", "__ChangeEvent", "__Feed")):
             return (2, n)
         return (3, n)
 
     ordered = [n for n in names
-               if n.endswith(DATA_SUFFIXES) or n in STANDARD_OBJECTS]
+               if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", n)]
     return sorted(ordered, key=rank)
 
 
@@ -396,6 +487,8 @@ def debug_mode(f: Fetcher, prefix: str, out: PrefixInfo) -> None:
          '} }' % uid)
     try:
         value = f.gql(prefix, q)
+    except (BudgetExceeded, HostNotAllowed):
+        raise
     except Exception as exc:  # noqa: BLE001
         out.access["debug_mode"] = type(exc).__name__
         return
@@ -471,9 +564,13 @@ def set_debug_mode(f: Fetcher, prefix: str, out: PrefixInfo,
 
 def data_api(f: Fetcher, prefix: str, out: PrefixInfo) -> None:
     """Read the classic Services Data API version and sobjects index."""
+    if "data_api" in out.access:
+        return
     base = prefix.rstrip("/")
     try:
         r = f.get(f.url(base + "/services/data/"))
+    except (BudgetExceeded, HostNotAllowed):
+        raise
     except Exception as exc:  # noqa: BLE001
         out.access["data_api"] = type(exc).__name__
         return
@@ -494,6 +591,8 @@ def data_api(f: Fetcher, prefix: str, out: PrefixInfo) -> None:
     out.access["data_api_version"] = latest
     try:
         r2 = f.get(f.url(f"{base}/services/data/v{latest}/sobjects/"))
+    except (BudgetExceeded, HostNotAllowed):
+        raise
     except Exception as exc:  # noqa: BLE001
         out.access["data_api_sobjects"] = type(exc).__name__
         return
@@ -503,8 +602,11 @@ def data_api(f: Fetcher, prefix: str, out: PrefixInfo) -> None:
             payload = json.loads(r2.body or "{}")
             objs = [o for o in (payload.get("sobjects") or [])
                     if isinstance(o, dict)]
+            names = [o.get("name") for o in objs
+                     if isinstance(o.get("name"), str)][:5000]
             out.access["data_api_objects"] = len(objs)
-            out.access["data_api_sample"] = [o.get("name") for o in objs[:10]]
+            out.access["data_api_names"] = names
+            out.access["data_api_sample"] = names[:10]
         except Exception:  # noqa: BLE001
             pass
 
@@ -522,7 +624,6 @@ def access_paths(f: Fetcher, prefix: str, out: PrefixInfo) -> None:
         out.access["guest_user"] = type(exc).__name__
 
     debug_mode(f, prefix, out)
-    data_api(f, prefix, out)
 
     objs = [o for o, v in out.objects.items() if (v.count or 0) > 0][:3]
     for obj in objs:

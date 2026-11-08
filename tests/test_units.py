@@ -25,7 +25,7 @@ from autoprobe.client import (Fetcher, MethodInfo, PrefixInfo, Run,  # noqa: E40
                               classify_method, split_apex_class)
 from autoprobe.http import Resp, Transport  # noqa: E402
 from autoprobe.objects import (_errors_for_object, data_api,  # noqa: E402
-                               debug_mode, set_debug_mode)
+                               debug_mode, set_debug_mode, site_map)
 from autoprobe.outputs import findings  # noqa: E402
 
 
@@ -211,6 +211,7 @@ def test_data_api() -> int:
              "/p", out)  # type: ignore[arg-type]
     assert out.access["data_api_version"] == "64.0", out.access
     assert out.access["data_api_objects"] == 1, out.access
+    assert out.access["data_api_names"] == ["Account"], out.access
     assert out.access["data_api_sample"] == ["Account"], out.access
 
     junk = PrefixInfo(host="h", prefix="/p")
@@ -218,6 +219,50 @@ def test_data_api() -> int:
     assert "versions" not in junk.access, junk.access
     assert junk.access["data_api"].startswith("status=200"), junk.access
     return 3
+
+
+def test_site_map_sources() -> int:
+    """All four type sources merge: REST, config, current app, schema, file."""
+    class Fake:
+        def url(self, path: str) -> str:
+            return "http://example.test" + path
+
+        def get(self, url: str):
+            if url.endswith("/services/data/"):
+                return Resp(200, {}, json.dumps(
+                    [{"version": "64.0"}]), url)
+            return Resp(200, {}, json.dumps({"sobjects": [
+                {"name": "Account"}, {"name": "Case"}]}), url)
+
+        def config(self, prefix: str):
+            rv = {"apiNamesToKeyPrefixes": {"Lead": "00Q"}}
+            return Resp(200, {}, json.dumps(
+                {"actions": [{"returnValue": rv}]}), "u")
+
+        def aura(self, prefix: str, descriptor: str, params: dict, **kw):
+            rv = {"rootLayoutConfig": {"attributes": {"values": {
+                "appMetadata": {"supportedEntities": ["Order", "Product2"]}}}}}
+            return Resp(200, {}, json.dumps(
+                {"actions": [{"returnValue": rv}]}), "u")
+
+        def gql(self, prefix: str, query: str):
+            return {"data": {"uiapi": {"query": {"EntityDefinition": {
+                "edges": [
+                    {"node": {"QualifiedApiName": {"value": "User"}}},
+                    {"node": {"QualifiedApiName": {"value": "Contract"}}}],
+                "totalCount": 2,
+                "pageInfo": {"hasNextPage": False}}}}}}
+
+    out = PrefixInfo(host="h", prefix="/p", tech="aura")
+    names = site_map(Fake(), "/p", out,  # type: ignore[arg-type]
+                     extra_names=["Extra__c", "Lead"])
+    for n in ("Account", "Case", "Order", "Product2", "User", "Contract",
+              "Extra__c", "Lead"):
+        assert n in names, (n, names)
+    for src in ("DataAPI+", "getConfigData+", "getCurrentApp+",
+                "EntityDefinition+", "types-file+"):
+        assert src in out.map_source, (src, out.map_source)
+    return 8
 
 
 def test_debug_mode() -> int:
@@ -421,7 +466,8 @@ def main() -> int:
                test_malformed_aura, test_proxy_wiring,
                test_probe_outcome, test_pageloader_attrs,
                test_apex_namespaces, test_probe_namespace, test_data_api,
-               test_debug_mode, test_set_debug_mode, test_debug_finding):
+               test_site_map_sources, test_debug_mode, test_set_debug_mode,
+               test_debug_finding):
         n = fn()
         print(f"PASS {fn.__name__} ({n})")
         total += n

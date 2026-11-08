@@ -47,8 +47,11 @@ def main() -> int:
         out = Path(td) / "run"
         defs = Path(td) / "defs.txt"
         defs.write_text("sitelayout://siteforce-generatedpage-mock.c1\n")
+        types_file = Path(td) / "types.txt"
+        types_file.write_text("# extra types\nExtra_Type__c\n", encoding="utf-8")
         rc = run(f"http://127.0.0.1:{port}/Alpha", out, "--discover",
-                 "--defs", str(defs), "--budget", "120")
+                 "--defs", str(defs), "--types", str(types_file),
+                 "--max-objects", "30", "--budget", "120")
         out = run_dir(out)
         print("exit", rc, "out", out.name)
 
@@ -61,6 +64,12 @@ def main() -> int:
             "history rows": matrix["Cardamom_Document__History"]["verdict"] == "n",
             "zero rows": matrix["Cardamom_Application__c"]["verdict"] == "0",
             "too large": matrix["Attachment"]["verdict"] == "no_access",
+            "supportedEntities merged": ("Order" in matrix
+                                         and "Product2" in matrix),
+            "REST types merged": "Account" in matrix and "Case" in matrix,
+            "EntityDefinition standards": ("User" in matrix
+                                           and "Contract" in matrix),
+            "types file merged": "Extra_Type__c" in matrix,
         }
 
         methods = list(csv.DictReader((out / "methods.csv").open()))

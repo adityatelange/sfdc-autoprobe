@@ -136,7 +136,10 @@ class H(BaseHTTPRequestHandler):
             rv = {"siteURLPrefix": "/" + self.path.strip("/").split("/")[0],
                   "currentNetworkId": "0DB000000000001",
                   "defaultOrgDomain": "mock.my.salesforce.com",
-                  "apiNamesToKeyPrefixes": MAP}
+                  "apiNamesToKeyPrefixes": MAP,
+                  "rootLayoutConfig": {"attributes": {"values": {
+                      "appMetadata": {"supportedEntities":
+                                      ["Order", "Product2"]}}}}}
             return self._send(200, json.dumps(
                 {"actions": [{"id": "1;a", "state": "SUCCESS",
                               "returnValue": rv}]}))
@@ -186,6 +189,19 @@ class H(BaseHTTPRequestHandler):
 
         if desc.endswith("executeGraphQL"):
             q = params.get("query") or (params.get("queryInput") or {}).get("query", "")
+            if "EntityDefinition(first:" in q:
+                rv = {"data": {"uiapi": {"query": {"EntityDefinition": {
+                    "edges": [
+                        {"node": {"QualifiedApiName": {"value": "User"}}},
+                        {"node": {"QualifiedApiName": {"value": "Contract"}}},
+                        {"node": {"QualifiedApiName":
+                                  {"value": "Cardamom_Application__c"}}}],
+                    "totalCount": 3,
+                    "pageInfo": {"endCursor": "c1", "hasNextPage": False}}}}},
+                    "errors": []}
+                return self._send(200, json.dumps(
+                    {"actions": [{"id": "1;a", "state": "SUCCESS",
+                                  "returnValue": rv}]}))
             if "UserPreferencesUserDebugModePref" in q:
                 value = getattr(self.server, "debug_mode_value", True)
                 rv = {"data": {"uiapi": {"query": {"User": {"edges": [

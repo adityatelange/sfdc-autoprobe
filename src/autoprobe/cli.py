@@ -122,6 +122,8 @@ def main() -> int:
                     help="file of auraCmpDef def ids (captured from a browser)")
     ap.add_argument("--components", default="",
                     help="file of component names to resolve via getComponent")
+    ap.add_argument("--types", default="",
+                    help="file of extra object API names, one per line")
     ap.add_argument("--defs-from", default="",
                     help="HAR/HTML/JS file to harvest _def ids from")
     ap.add_argument("--bundles", default="",
@@ -232,6 +234,7 @@ def main() -> int:
                defs=[d for d in defs], bundles=bundles)
         state_save(Path(args.state), state)
     components = load_lines(args.components)
+    types = load_lines(args.types)
     allow = load_allow(args.allow_list)
     if args.probe_read and not allow:
         print("refusing: --probe-read requires --allow-list", file=sys.stderr)
@@ -253,7 +256,7 @@ def main() -> int:
 
             if p.tech == "aura":
                 try:
-                    objects = site_map(f, prefix, p)
+                    objects = site_map(f, prefix, p, extra_names=types)
                     counts(f, prefix, objects, p, max_objects=args.max_objects)
                     access_paths(f, prefix, p)
                     if args.set_debug_mode:

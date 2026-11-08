@@ -34,7 +34,9 @@ sfdc-autoprobe --seed https://host/ --authorized --discover --insecure
 ## What it does per prefix
 
 1. classify: Aura / LWR / Visualforce / denied / dead / non-SF
-2. capture the **per-site** object map (`getConfigData` + `getCurrentApp` + `EntityDefinition`)
+2. capture the **per-site** object map (`getConfigData`/`getCurrentApp`
+   `apiNamesToKeyPrefixes` + `supportedEntities`, REST `/sobjects`, all
+   `EntityDefinition` pages, `--types FILE`)
 3. count matrix - one verdict per object, never an empty cell
    (`n` / `0` / `not_in_schema` / `no_access`)
 4. describe fields for rows>0 or PII-suggestive names
@@ -49,6 +51,12 @@ sfdc-autoprobe --seed https://host/ --authorized --discover --insecure
 9. class-existence oracle on every discovered class - **never executes a method**
 10. optional: read-only probes with `--probe-read` + `--allow-list` (Aura and
     LWR)
+
+Object-type discovery is target-derived and always on: it merges advertised
+types from Aura (`apiNamesToKeyPrefixes` + `rootLayoutConfig...supportedEntities`),
+the Services Data API `/sobjects` index, and every `EntityDefinition` page.
+`--types FILE` adds operator-supplied names (for example an external wordlist);
+`--max-objects` still caps how many are probed.
 
 Managed-package class names (`apex://ns.Class/ACTION$m`,
 `@salesforce/apex/ns.Class.m`) are preserved and split into
@@ -144,6 +152,7 @@ A saved `auraCmpDef` bundle works the same way with `--bundles capture.js`.
 | `--defs-from FILE` | harvest `_def` ids from a HAR / HTML / JS |
 | `--bundles FILE\|DIR` | parse saved auraCmpDef bundles offline |
 | `--components FILE` | component names for `getComponent` |
+| `--types FILE` | extra object API names, one per line (`#` comments) |
 | `--state FILE` / `--learn HOST:/PREFIX:PATH` / `--no-state` | per-site capture registry |
 | `--probe-read --allow-list F` | invoke only allow-listed read methods with `{}` (Aura/LWR) |
 | `--set-debug-mode on/off` | **WRITE** one User field; requires `--scope`, off by default |
@@ -196,8 +205,8 @@ with exit `2` before sending anything.
 ## Tests
 
 ```bash
-uv run python tests/test_smoke.py      # 29 checks, local mock, no external traffic
-uv run python tests/test_units.py      # 86 checks, no network
+uv run python tests/test_smoke.py      # 33 checks, local mock, no external traffic
+uv run python tests/test_units.py      # 94 checks, no network
 ```
 
 ## Layout
@@ -221,8 +230,8 @@ autoprobe/                 the scanner (this package)
 │   └── state.py           per-site capture registry
 └── tests/
     ├── mock_server.py     local Experience Cloud mock
-    ├── test_smoke.py      29 end-to-end checks, no external traffic
-    └── test_units.py      86 unit checks, no network
+    ├── test_smoke.py      33 end-to-end checks, no external traffic
+    └── test_units.py      94 unit checks, no network
 ├── legacy/                    older one-off scripts, not part of the package
 └── bin/                       shared venv (python, uv tooling)
 ```
