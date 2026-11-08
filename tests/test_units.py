@@ -24,8 +24,8 @@ from autoprobe.cli import (non_negative_float, non_negative_int,  # noqa: E402
 from autoprobe.client import (Fetcher, MethodInfo, PrefixInfo, Run,  # noqa: E402
                               classify_method, split_apex_class)
 from autoprobe.http import Resp, Transport  # noqa: E402
-from autoprobe.objects import (_errors_for_object, debug_mode,  # noqa: E402
-                               set_debug_mode)
+from autoprobe.objects import (_errors_for_object, data_api,  # noqa: E402
+                               debug_mode, set_debug_mode)
 from autoprobe.outputs import findings  # noqa: E402
 
 
@@ -190,6 +190,34 @@ def test_pageloader_attrs() -> int:
     assert attrs["priority"] == "0", attrs
     assert "DemoController" in {m.cls for m in out.methods}, out.methods
     return 6
+
+
+def test_data_api() -> int:
+    """Services Data API discovery reads versions and the sobjects index."""
+    class Fake:
+        def __init__(self, first: str, second: str) -> None:
+            self.first, self.second = first, second
+
+        def url(self, path: str) -> str:
+            return "http://example.test" + path
+
+        def get(self, url: str):
+            body = self.first if url.endswith("/services/data/") else self.second
+            return Resp(200, {}, body, url)
+
+    out = PrefixInfo(host="h", prefix="/p")
+    data_api(Fake(json.dumps([{"version": "59.0"}, {"version": "64.0"}]),
+                  json.dumps({"sobjects": [{"name": "Account"}]})),
+             "/p", out)  # type: ignore[arg-type]
+    assert out.access["data_api_version"] == "64.0", out.access
+    assert out.access["data_api_objects"] == 1, out.access
+    assert out.access["data_api_sample"] == ["Account"], out.access
+
+    junk = PrefixInfo(host="h", prefix="/p")
+    data_api(Fake("<html>", "{}"), "/p", junk)  # type: ignore[arg-type]
+    assert "versions" not in junk.access, junk.access
+    assert junk.access["data_api"].startswith("status=200"), junk.access
+    return 3
 
 
 def test_debug_mode() -> int:
@@ -381,7 +409,8 @@ def test_proxy_wiring() -> int:
     h2 = [h for h in t2.opener.handlers
           if isinstance(h, urllib.request.ProxyHandler)]
     assert h2 == [], h2
-    return 3
+    assert Transport(budget=1, rate=0, user_agent="custom/2").ua == "custom/2"
+    return 4
 
 
 def main() -> int:
@@ -391,7 +420,7 @@ def main() -> int:
                test_cli_bounds, test_error_attribution,
                test_malformed_aura, test_proxy_wiring,
                test_probe_outcome, test_pageloader_attrs,
-               test_apex_namespaces, test_probe_namespace,
+               test_apex_namespaces, test_probe_namespace, test_data_api,
                test_debug_mode, test_set_debug_mode, test_debug_finding):
         n = fn()
         print(f"PASS {fn.__name__} ({n})")

@@ -42,7 +42,8 @@ sfdc-autoprobe --seed https://host/ --authorized --discover --insecure
    `VersionData` of the smallest, magic-byte classification
 6. history rows with `OldvalString` / `NewvalString`
 7. access paths: guest identity, guest debug-mode flag, list views,
-   self-registration, LWR bridge, LWR data, apexrest, `/apex/`
+   self-registration, LWR bridge, LWR data, apexrest, `/apex/`, and the
+   Services Data API version/sobjects index
 8. Apex descriptors: LWR view bundles automatically; Aura via route table,
    pageLoader, captured defs (see below)
 9. class-existence oracle on every discovered class - **never executes a method**
@@ -68,7 +69,8 @@ silent `methods=0`. `--probe-read` on a VF/other prefix records `probe_skipped`.
 | record samples | `{object}(first:5)` with **all safe scalar fields** | ≤5 per object |
 | file body | `VersionData` of the **smallest 5** entries, each ≤1 MB | ≤5 bodies |
 | history | ≤3 objects × 3 rows, `OldvalString`/`NewvalString` | ≤9 rows |
-| access paths | guest user id, list-view names/ids | ids |
+| access paths | guest user id, list-view names/ids, Data API version/sobject names | ids, names |
+| Data API | version list, sobjects index | version, count, first 10 names |
 
 Record samples carry the object's full scalar field set (String, TextArea,
 Picklist, DateTime, Date, Boolean, Currency, Double, Int, Percent, Email, Phone,
@@ -132,6 +134,7 @@ A saved `auraCmpDef` bundle works the same way with `--bundles capture.js`.
 | `--discover` / `--depth N` | sitemap recursion |
 | `--max-prefixes`, `--max-objects` | hard caps |
 | `--budget`, `--rate`, `--timeout` | request budget, req/s, socket timeout |
+| `--user-agent UA` | HTTP User-Agent (default `sfdc-autoprobe/1.0`) |
 | `--fast` | no oracle, 3 describes, 20 objects |
 | `--no-fields`, `--no-files`, `--no-oracle` | skip layers |
 | `--force-files` | query `ContentVersion`/`VersionData` even at count 0 |
@@ -193,8 +196,8 @@ with exit `2` before sending anything.
 ## Tests
 
 ```bash
-uv run python tests/test_smoke.py      # 27 checks, local mock, no external traffic
-uv run python tests/test_units.py      # 82 checks, no network
+uv run python tests/test_smoke.py      # 29 checks, local mock, no external traffic
+uv run python tests/test_units.py      # 86 checks, no network
 ```
 
 ## Layout
@@ -218,8 +221,8 @@ autoprobe/                 the scanner (this package)
 │   └── state.py           per-site capture registry
 └── tests/
     ├── mock_server.py     local Experience Cloud mock
-    ├── test_smoke.py      27 end-to-end checks, no external traffic
-    └── test_units.py      82 unit checks, no network
+    ├── test_smoke.py      29 end-to-end checks, no external traffic
+    └── test_units.py      86 unit checks, no network
 ├── legacy/                    older one-off scripts, not part of the package
 └── bin/                       shared venv (python, uv tooling)
 ```

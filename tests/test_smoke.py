@@ -197,6 +197,12 @@ def main() -> int:
         checks["findings"] = any(f["rule"] == "GUEST_ROWS" for f in findings)
         checks["debug mode finding"] = any(
             f["rule"] == "DEBUG_MODE_ENABLED" for f in findings)
+        run_main = json.load((out / "run.json").open())
+        checks["data api"] = any(
+            (p.get("access") or {}).get("data_api_objects") == 3
+            for p in run_main["prefixes"])
+        checks["data api finding"] = any(
+            f["rule"] == "DATA_API_OPEN" for f in findings)
         checks["no gaps"] = json.load((out / "summary.json").open())["gaps"] == []
         checks["discovery"] = any(
             p["key"].endswith("/Beta")

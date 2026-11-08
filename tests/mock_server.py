@@ -40,6 +40,16 @@ class H(BaseHTTPRequestHandler):
         if p == "/robots.txt":
             return self._send(200, f"Sitemap: http://127.0.0.1:{self.server.server_port}/sitemap.xml",
                               "text/plain")
+        if p.endswith("/services/data/"):
+            return self._send(200, json.dumps([
+                {"label": "Winter '24", "url": "/services/data/v59.0",
+                 "version": "59.0"},
+                {"label": "Spring '25", "url": "/services/data/v64.0",
+                 "version": "64.0"}]))
+        if "/services/data/v" in p and p.endswith("/sobjects/"):
+            return self._send(200, json.dumps({"sobjects": [
+                {"name": "Account"}, {"name": "Case"},
+                {"name": "Cardamom_Document__c"}]}))
         if p == "/sitemap.xml":
             return self._send(200, (
                 '<?xml version="1.0"?><urlset>'

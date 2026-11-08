@@ -191,6 +191,13 @@ def findings(run: Run) -> list[dict]:
             out.append({"rule": "DEBUG_MODE_ENABLED", "severity": "Medium",
                         "where": p.key, "detail": detail})
 
+        if str(p.access.get("data_api_sobjects", "")).startswith("status=200"):
+            out.append({"rule": "DATA_API_OPEN", "severity": "Info",
+                        "where": p.key,
+                        "count": p.access.get("data_api_objects"),
+                        "detail": f"Services Data API v{p.access.get('data_api_version')} "
+                                  "returns a sobjects index"})
+
         if p.tech == "lwr" and p.access.get("lwr_bridge") == "live":
             out.append({"rule": "LWR_BRIDGE", "severity": "Info",
                         "where": p.key,

@@ -100,6 +100,8 @@ def main() -> int:
                     help="requests/second; 0 disables throttling")
     ap.add_argument("--timeout", type=positive_int, default=20)
     ap.add_argument("--proxy", default=None)
+    ap.add_argument("--user-agent", default="sfdc-autoprobe/1.0",
+                    help="HTTP User-Agent (default: sfdc-autoprobe/1.0)")
     ap.add_argument("--insecure", action="store_true")
     ap.add_argument("--out", default="")
     ap.add_argument("--dry-run", action="store_true")
@@ -166,7 +168,8 @@ def main() -> int:
     scheme = urlparse(args.seed).scheme or "https"
     f = Fetcher(out, scheme=scheme, proxy=args.proxy, insecure=args.insecure,
                 timeout=args.timeout, rate=args.rate, budget=args.budget,
-                dry_run=args.dry_run, allow_hosts=allow_hosts)
+                dry_run=args.dry_run, allow_hosts=allow_hosts,
+                user_agent=args.user_agent)
 
     seed_prefix = urlparse(args.seed).path.rstrip("/")
     run = Run(seed=args.seed)

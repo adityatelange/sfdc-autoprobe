@@ -469,6 +469,46 @@ def set_debug_mode(f: Fetcher, prefix: str, out: PrefixInfo,
     out.access["debug_mode_write"] = result
 
 
+def data_api(f: Fetcher, prefix: str, out: PrefixInfo) -> None:
+    """Read the classic Services Data API version and sobjects index."""
+    base = prefix.rstrip("/")
+    try:
+        r = f.get(f.url(base + "/services/data/"))
+    except Exception as exc:  # noqa: BLE001
+        out.access["data_api"] = type(exc).__name__
+        return
+    body = r.body or ""
+    out.access["data_api"] = f"status={r.status}"
+    if r.status != 200 or not body.lstrip().startswith("["):
+        out.access["data_api"] = f"status={r.status} {short(body, 60)}"
+        return
+    try:
+        versions = json.loads(body)
+        latest = max(
+            (v.get("version") for v in versions
+             if isinstance(v, dict) and isinstance(v.get("version"), str)),
+            key=lambda s: tuple(int(x) for x in s.split(".") if x.isdigit()))
+    except Exception:  # noqa: BLE001
+        out.access["data_api"] = "versions_unparsed"
+        return
+    out.access["data_api_version"] = latest
+    try:
+        r2 = f.get(f.url(f"{base}/services/data/v{latest}/sobjects/"))
+    except Exception as exc:  # noqa: BLE001
+        out.access["data_api_sobjects"] = type(exc).__name__
+        return
+    out.access["data_api_sobjects"] = f"status={r2.status}"
+    if r2.status == 200:
+        try:
+            payload = json.loads(r2.body or "{}")
+            objs = [o for o in (payload.get("sobjects") or [])
+                    if isinstance(o, dict)]
+            out.access["data_api_objects"] = len(objs)
+            out.access["data_api_sample"] = [o.get("name") for o in objs[:10]]
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def access_paths(f: Fetcher, prefix: str, out: PrefixInfo) -> None:
     """Guest identity, list views, self-registration."""
     try:
@@ -482,6 +522,7 @@ def access_paths(f: Fetcher, prefix: str, out: PrefixInfo) -> None:
         out.access["guest_user"] = type(exc).__name__
 
     debug_mode(f, prefix, out)
+    data_api(f, prefix, out)
 
     objs = [o for o, v in out.objects.items() if (v.count or 0) > 0][:3]
     for obj in objs:
