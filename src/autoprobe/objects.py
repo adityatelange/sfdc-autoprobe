@@ -770,6 +770,66 @@ def classic_controllers(f: Fetcher, prefix: str, out: PrefixInfo,
         out.access.setdefault("classic_controllers", {})[label] = result
 
 
+_CMC_BOOTSTRAP_DESC = (
+    "serviceComponent://ui.communities.components.aura.components."
+    "communitySetup.cmc.CMCAppController/ACTION$getAppBootstrapData")
+
+
+def object_home_urls(f: Fetcher, prefix: str, out: PrefixInfo) -> None:
+    """Map object API names to their Experience Cloud home URLs - read-only.
+
+    Calls CMCAppController.getAppBootstrapData (same as aura-inspector) and
+    reads `apiNameToObjectHomeUrls` out of the component model. The mapping
+    reveals which objects have a browsable list/home page in the site.
+    """
+    try:
+        resp = f.aura(prefix, _CMC_BOOTSTRAP_DESC, {})
+    except (BudgetExceeded, HostNotAllowed):
+        raise
+    except Exception as exc:  # noqa: BLE001
+        out.access["object_home_urls"] = {"error": type(exc).__name__}
+        return
+
+    body = getattr(resp, "body", "") or ""
+    urls = _parse_home_urls(body)
+    if urls:
+        out.access["object_home_urls"] = urls
+    else:
+        out.access["object_home_urls"] = {
+            "status": getattr(resp, "status", 0), "found": 0}
+
+
+def _parse_home_urls(body: str) -> dict:
+    """Pull apiNameToObjectHomeUrls from the getAppBootstrapData response.
+
+    Salesforce nests `components[].model` either at the top of the payload or
+    under the action, so check both; keep only string->string entries.
+    """
+    try:
+        payload = json.loads(body)
+    except Exception:  # noqa: BLE001
+        return {}
+    candidates = []
+    if isinstance(payload.get("components"), list):
+        candidates += payload["components"]
+    for act in payload.get("actions") or []:
+        if isinstance(act, dict) and isinstance(act.get("components"), list):
+            candidates += act["components"]
+        rv = act.get("returnValue") if isinstance(act, dict) else None
+        if isinstance(rv, dict) and isinstance(
+                rv.get("apiNameToObjectHomeUrls"), dict):
+            candidates.append({"model": rv})
+    for comp in candidates:
+        model = comp.get("model") if isinstance(comp, dict) else None
+        mapping = model.get("apiNameToObjectHomeUrls") \
+            if isinstance(model, dict) else None
+        if isinstance(mapping, dict):
+            return {str(k): short(str(v), 200)
+                    for k, v in mapping.items()
+                    if isinstance(k, str) and isinstance(v, str)}
+    return {}
+
+
 def self_registration(f: Fetcher, prefix: str, out: PrefixInfo) -> None:
     """Check whether guest self-registration is enabled - read-only.
 
@@ -848,6 +908,7 @@ def access_paths(f: Fetcher, prefix: str, out: PrefixInfo,
 
     debug_mode(f, prefix, out)
     self_registration(f, prefix, out)
+    object_home_urls(f, prefix, out)
     apex_rest(f, prefix, out)
     classic_controllers(f, prefix, out, include_records=include_records)
     document_path(f, prefix, out)

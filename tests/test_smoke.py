@@ -255,6 +255,16 @@ def main() -> int:
         checks["self-reg detected"] = any(
             ((p.get("access") or {}).get("self_registration") or {})
             .get("enabled") is True for p in run_main["prefixes"])
+
+        home_urls = {}
+        for p in run_main["prefixes"]:
+            home_urls.update((p.get("access") or {}).get(
+                "object_home_urls") or {})
+        checks["home urls mapped"] = (
+            home_urls.get("Account", "").endswith("/Default")
+            and "Cardamom_Customer__c" in home_urls)
+        report_main = (out / "report.html").read_text(encoding="utf-8")
+        checks["home urls in report"] = "object home URLs" in report_main
         checks["self-reg finding"] = any(
             f["rule"] == "SELF_REGISTRATION_ENABLED" for f in findings)
 

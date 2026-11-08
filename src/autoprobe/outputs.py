@@ -384,6 +384,27 @@ def _report_html(run: Run, gaps: list[str]) -> str:
     if not any_obj:
         parts.append('<p class="empty">no objects mapped</p>')
 
+    # object home URLs (CMCAppController.getAppBootstrapData)
+    home_rows = []
+    for p in run.prefixes:
+        urls = (p.access or {}).get("object_home_urls")
+        if isinstance(urls, dict):
+            for api, url in urls.items():
+                if api in ("error", "status", "found"):
+                    continue
+                home_rows.append((p.key, api, url))
+    if home_rows:
+        parts.append("<h2>object home URLs</h2>")
+        parts.append('<table><thead><tr><th class="nowrap">object</th>'
+                     '<th>home URL</th><th class="nowrap">where</th>'
+                     "</tr></thead><tbody>")
+        for key, api, url in sorted(home_rows, key=lambda r: (r[1], r[0])):
+            parts.append(
+                f'<tr><td class="nowrap"><code>{_esc(api)}</code></td>'
+                f'<td><code>{_esc(url)}</code></td>'
+                f'<td class="muted nowrap">{_esc(key)}</td></tr>')
+        parts.append("</tbody></table>")
+
     # methods
     all_methods = [(p, m) for p in run.prefixes for m in p.methods]
     if all_methods:

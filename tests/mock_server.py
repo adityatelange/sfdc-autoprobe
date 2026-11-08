@@ -175,6 +175,15 @@ class H(BaseHTTPRequestHandler):
                 {"actions": [{"id": "1;a", "state": "SUCCESS",
                               "returnValue": {"ok": True}}]}))
 
+        if desc.endswith("CMCAppController/ACTION$getAppBootstrapData"):
+            return self._send(200, json.dumps({"actions": [{
+                "id": "17;a", "state": "SUCCESS",
+                "returnValue": {},
+                "components": [{"model": {"apiNameToObjectHomeUrls": {
+                    "Account": "/Alpha/s/account/Account/Default",
+                    "Cardamom_Customer__c": "/Alpha/s/cardamom_customer__c/Cardamom_Customer__c/Default"
+                }}}]}]}))
+
         if desc.endswith("getIsSelfRegistrationEnabled"):
             return self._send(200, json.dumps(
                 {"actions": [{"id": "1;a", "state": "SUCCESS",
