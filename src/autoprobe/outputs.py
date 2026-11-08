@@ -195,6 +195,24 @@ def findings(run: Run) -> list[dict]:
             out.append({"rule": "DEBUG_MODE_ENABLED", "severity": "Medium",
                         "where": p.key, "detail": detail})
 
+        lvs = p.access.get("list_views") or {}
+        if isinstance(lvs, dict):
+            exposed = []
+            for obj, entry in lvs.items():
+                views = (entry or {}).get("views") if isinstance(entry, dict) \
+                    else None
+                for v in views or []:
+                    if isinstance(v, dict) and v.get("records"):
+                        total = v.get("total")
+                        exposed.append(
+                            f"{obj}/{v.get('name')}"
+                            + (f" ({total})" if total is not None else ""))
+            if exposed:
+                out.append({"rule": "LIST_VIEW_RECORDS", "severity": "High",
+                            "where": p.key, "count": len(exposed),
+                            "detail": "guest reads records via list view(s): "
+                                      + ", ".join(exposed[:8])})
+
         selfreg = p.access.get("self_registration") or {}
         if isinstance(selfreg, dict) and selfreg.get("enabled"):
             detail = ("guest self-registration is enabled; an unauthenticated "

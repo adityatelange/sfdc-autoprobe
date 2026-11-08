@@ -193,6 +193,24 @@ class H(BaseHTTPRequestHandler):
                                   {"apiName": "Id"},
                                   {"apiName": "Name"},
                                   {"apiName": f"{obj}_Field__c"}]}}]}))
+        if desc.endswith(
+                "ListViewPickerDataProviderController/ACTION$getInitialListViews"):
+            return self._send(200, json.dumps({"actions": [{
+                "id": "1;a", "state": "SUCCESS",
+                "returnValue": {"listViews": [
+                    {"label": "All", "id": "00B000000000001"},
+                    {"label": "Recently Viewed", "id": "00B000000000002"}]}}]}))
+
+        if desc.endswith(
+                "ListViewDataManagerController/ACTION$getItems"):
+            name = params.get("filterName", "")
+            rows = ([{"recordId": "001000000000001"}]
+                    if name == "All" else [])
+            return self._send(200, json.dumps({"actions": [{
+                "id": "1;a", "state": "SUCCESS",
+                "returnValue": {"recordIdActionsList": rows,
+                                "totalCount": len(rows)}}]}))
+
         if (desc.endswith("SelectableListDataProviderController/ACTION$getItems")
                 or desc.endswith(
                     "ScopedResultsDataProviderController/ACTION$getLookupItems")):

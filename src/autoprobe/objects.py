@@ -851,17 +851,96 @@ def access_paths(f: Fetcher, prefix: str, out: PrefixInfo,
     apex_rest(f, prefix, out)
     classic_controllers(f, prefix, out, include_records=include_records)
     document_path(f, prefix, out)
+    list_views(f, prefix, out, include_records=include_records)
 
-    objs = [o for o, v in out.objects.items() if (v.count or 0) > 0][:3]
+
+_LVPICKER_DESC = (
+    "serviceComponent://ui.force.components.controllers.lists."
+    "listViewPickerDataProvider.ListViewPickerDataProviderController/"
+    "ACTION$getInitialListViews")
+_LVDATA_DESC = (
+    "serviceComponent://ui.force.components.controllers.lists."
+    "listViewDataManager.ListViewDataManagerController/ACTION$getItems")
+
+
+def list_views(f: Fetcher, prefix: str, out: PrefixInfo,
+               include_records: bool = True, max_objects: int = 3,
+               max_views: int = 5) -> None:
+    """Enumerate UI list views and validate which actually return records.
+
+    Two stages, matching aura-inspector: `getInitialListViews` lists the views
+    for an object, then `getItems` per view checks whether the guest actually
+    gets records back (`recordIdActionsList` non-empty) and its `totalCount`.
+    Stage two reads record data, so it is skipped under `--counts-only`.
+    """
+    objs = [o for o, v in out.objects.items() if (v.count or 0) > 0][:max_objects]
     for obj in objs:
+        entry: dict = {"views": []}
         try:
-            resp = f.aura(prefix,
-                          "aura://ListUiController/ACTION$getListsByObjectName",
-                          {"objectApiName": obj})
-            body = getattr(resp, "body", "") or ""
-            names = re.findall(r'"name"\s*:\s*"([^"]{2,60})"', body)
-            ids = re.findall(r'"id"\s*:\s*"(00B[A-Za-z0-9]{12})"', body)
-            out.access.setdefault("list_views", {})[obj] = {
-                "names": names[:5], "ids": ids[:5]}
+            resp = f.aura(prefix, _LVPICKER_DESC,
+                          {"scope": obj, "maxMruResults": 10,
+                           "maxAllResults": 20})
+        except (BudgetExceeded, HostNotAllowed):
+            raise
         except Exception as exc:  # noqa: BLE001
-            out.access.setdefault("list_views", {})[obj] = type(exc).__name__
+            out.access.setdefault("list_views", {})[obj] = {
+                "error": type(exc).__name__}
+            continue
+
+        views = _parse_list_views(getattr(resp, "body", "") or "")
+        for v in views[:max_views]:
+            vrec: dict = {"name": v.get("name"), "id": v.get("id")}
+            if include_records and v.get("name"):
+                vrec.update(_validate_list_view(f, prefix, obj, v["name"]))
+            entry["views"].append(vrec)
+        accessible = [v for v in entry["views"] if v.get("records")]
+        if accessible:
+            entry["accessible"] = len(accessible)
+        out.access.setdefault("list_views", {})[obj] = entry
+
+
+def _parse_list_views(body: str) -> list[dict]:
+    """Pull {name, id} from a getInitialListViews returnValue.listViews."""
+    try:
+        act = ((json.loads(body).get("actions") or [{}])[0]) or {}
+        rv = act.get("returnValue") or {}
+        views = rv.get("listViews")
+        if isinstance(views, list):
+            return [{"name": v.get("label") or v.get("name"),
+                     "id": v.get("id")}
+                    for v in views if isinstance(v, dict)
+                    and (v.get("label") or v.get("name"))]
+    except Exception:  # noqa: BLE001
+        pass
+    # Fallback: scrape names/ids from an unexpected shape.
+    names = re.findall(r'"(?:label|name)"\s*:\s*"([^"]{2,60})"', body)
+    ids = re.findall(r'"(00B[A-Za-z0-9]{12})"', body)
+    return [{"name": n, "id": None} for n in names[:10]] or \
+           [{"name": None, "id": i} for i in ids[:10]]
+
+
+def _validate_list_view(f: Fetcher, prefix: str, obj: str,
+                        filter_name: str) -> dict:
+    """getItems for one view: does the guest get records, and how many?"""
+    try:
+        resp = f.aura(prefix, _LVDATA_DESC,
+                      {"filterName": filter_name, "entityName": obj,
+                       "pageSize": 50, "layoutType": "LIST",
+                       "getCount": True, "enableRowActions": False,
+                       "offset": 0})
+    except (BudgetExceeded, HostNotAllowed):
+        raise
+    except Exception as exc:  # noqa: BLE001
+        return {"error": type(exc).__name__}
+    try:
+        act = ((json.loads(getattr(resp, "body", "") or "").get("actions")
+                or [{}])[0]) or {}
+        if act.get("state") != "SUCCESS":
+            return {"records": False, "state": act.get("state", "")}
+        rv = act.get("returnValue") or {}
+        rows = rv.get("recordIdActionsList")
+        n = len(rows) if isinstance(rows, list) else 0
+        return {"records": n > 0, "returned": n,
+                "total": rv.get("totalCount")}
+    except Exception:  # noqa: BLE001
+        return {"records": False, "state": "unparsed"}

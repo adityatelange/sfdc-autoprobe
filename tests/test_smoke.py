@@ -257,6 +257,18 @@ def main() -> int:
             .get("enabled") is True for p in run_main["prefixes"])
         checks["self-reg finding"] = any(
             f["rule"] == "SELF_REGISTRATION_ENABLED" for f in findings)
+
+        # list-view discovery: validated two-stage flow finds an accessible view
+        lv = {}
+        for p in run_main["prefixes"]:
+            lv.update((p.get("access") or {}).get("list_views") or {})
+        accessible_view = any(
+            v.get("records") is True
+            for entry in lv.values()
+            for v in (entry.get("views") or []) if isinstance(entry, dict))
+        checks["list-view validated"] = accessible_view
+        checks["list-view finding"] = any(
+            f["rule"] == "LIST_VIEW_RECORDS" for f in findings)
         checks["no gaps"] = json.load((out / "summary.json").open())["gaps"] == []
         checks["discovery"] = any(
             p["key"].endswith("/Beta")
