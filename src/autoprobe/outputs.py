@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import csv
+import html
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .apex import ORACLE_KNOWN_STATES
@@ -10,6 +12,8 @@ from .client import Run
 
 VERDICTS = {"n", "0", "not_in_schema", "no_access", "error"}
 SEV_ORDER = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3, "Info": 4}
+VERDICT_LABEL = {"n": "with rows", "0": "empty", "not_in_schema": "absent",
+                 "no_access": "blocked", "error": "error"}
 
 
 def load_baseline(path: str) -> dict[tuple[str, str], tuple[str, int | None]]:
@@ -237,6 +241,154 @@ def completeness(run: Run) -> list[str]:
             if p.objects and any(v.verdict == "" for v in p.objects.values()):
                 bad.append(f"{p.key}: empty matrix cell")
     return bad
+
+
+# -- HTML report ----------------------------------------------------------
+_REPORT_CSS = """
+:root{color-scheme:light dark;
+  --bg:#fff;--fg:#1a1a1a;--muted:#666;--card:#f7f7f8;--line:#e3e3e6;
+  --crit:#b00020;--high:#d13438;--med:#b8860b;--low:#0b6bcb;--info:#6b7280;
+  --good:#1a7f37;--accent:#0b6bcb}
+@media (prefers-color-scheme:dark){:root{
+  --bg:#15171a;--fg:#e6e6e6;--muted:#9aa0a6;--card:#1e2126;--line:#2b2f36;
+  --crit:#ff6b6b;--high:#ff8a80;--med:#e0b020;--low:#58a6ff;--info:#9aa0a6;
+  --good:#3fb950;--accent:#58a6ff}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);
+  font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+.wrap{max-width:1100px;margin:0 auto;padding:24px 20px 64px}
+h1{font-size:20px;margin:0 0 4px}
+h2{font-size:15px;margin:32px 0 10px;border-bottom:1px solid var(--line);
+  padding-bottom:6px}
+.sub{color:var(--muted);font-size:13px;margin:0 0 20px}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);
+  vertical-align:top}
+th{color:var(--muted);font-weight:600;font-size:12px;
+  text-transform:uppercase;letter-spacing:.03em}
+tbody tr:hover{background:var(--card)}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+.badge{display:inline-block;padding:1px 7px;border-radius:4px;font-size:11px;
+  font-weight:700;color:#fff;white-space:nowrap}
+.b-Critical{background:var(--crit)}.b-High{background:var(--high)}
+.b-Medium{background:var(--med)}.b-Low{background:var(--low)}
+.b-Info{background:var(--info)}
+.v{font-weight:600}.v-n{color:var(--good)}.v-0{color:var(--muted)}
+.v-not_in_schema{color:var(--med)}.v-no_access{color:var(--high)}
+.v-error{color:var(--crit)}
+.tech{font-weight:600}
+.muted{color:var(--muted)}
+.right{text-align:right}
+.empty{color:var(--muted);font-style:italic;padding:12px 0}
+footer{margin-top:40px;color:var(--muted);font-size:12px}
+@media print{tbody tr:hover{background:none}tr{break-inside:avoid}}
+"""
+
+
+def _esc(x) -> str:
+    return html.escape("" if x is None else str(x))
+
+
+def _report_html(run: Run, gaps: list[str]) -> str:
+    parts: list[str] = []
+    parts.append(f"<h1>sfdc-autoprobe report</h1>")
+    generated = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    parts.append(
+        f'<p class="sub">seed <code>{_esc(run.seed)}</code> · '
+        f'{len(run.prefixes)} prefixes · {run.requests} requests · '
+        f'{len(run.findings)} findings · generated {generated}</p>')
+
+    # findings (severity-sorted; the sub line above carries the count)
+    parts.append("<h2>findings</h2>")
+    if run.findings:
+        rows = sorted(run.findings, key=lambda f: SEV_ORDER.get(
+            f.get("severity"), 9))
+        parts.append("<table><thead><tr><th>severity</th><th>rule</th>"
+                     "<th>where</th><th>object</th><th>detail</th>"
+                     "</tr></thead><tbody>")
+        for f in rows:
+            sev = f.get("severity", "Info")
+            parts.append(
+                f'<tr><td><span class="badge b-{sev}">{sev}</span></td>'
+                f'<td><code>{_esc(f.get("rule"))}</code></td>'
+                f'<td class="muted">{_esc(f.get("where"))}</td>'
+                f'<td>{_esc(f.get("object"))}</td>'
+                f'<td>{_esc(f.get("detail"))}</td></tr>')
+        parts.append("</tbody></table>")
+    else:
+        parts.append('<p class="empty">no findings</p>')
+
+    # per-prefix object matrix
+    parts.append("<h2>object matrix</h2>")
+    any_obj = False
+    for p in run.prefixes:
+        if not p.objects:
+            continue
+        any_obj = True
+        parts.append(
+            f'<h3 style="font-size:13px;margin:18px 0 6px">'
+            f'<span class="tech">{_esc(p.key)}</span> '
+            f'<span class="muted">{_esc(p.tech)}'
+            + (f' · {_esc(p.org)}' if p.org else "") + '</span></h3>')
+        parts.append("<table><thead><tr><th>object</th><th>verdict</th>"
+                     '<th class="right">count</th><th>note</th>'
+                     "</tr></thead><tbody>")
+        for o, v in sorted(p.objects.items(),
+                           key=lambda kv: (SEV_ORDER.get("", 9),
+                                           -(kv[1].count or 0), kv[0])):
+            label = VERDICT_LABEL.get(v.verdict, v.verdict)
+            parts.append(
+                f'<tr><td><code>{_esc(o)}</code></td>'
+                f'<td class="v v-{_esc(v.verdict)}">{_esc(label)}</td>'
+                f'<td class="right">{"" if v.count is None else v.count}</td>'
+                f'<td class="muted">{_esc(v.note)}</td></tr>')
+        parts.append("</tbody></table>")
+    if not any_obj:
+        parts.append('<p class="empty">no objects mapped</p>')
+
+    # methods
+    all_methods = [(p, m) for p in run.prefixes for m in p.methods]
+    if all_methods:
+        parts.append("<h2>apex methods</h2>")
+        parts.append("<table><thead><tr><th>class</th><th>method</th>"
+                     "<th>class.</th><th>where</th><th>source</th>"
+                     "</tr></thead><tbody>")
+        cls_color = {"read": "var(--good)", "write": "var(--high)",
+                     "unknown": "var(--med)"}
+        for p, m in all_methods:
+            col = cls_color.get(m.classification, "var(--fg)")
+            parts.append(
+                f'<tr><td><code>{_esc(m.cls)}</code></td>'
+                f'<td><code>{_esc(m.method)}</code></td>'
+                f'<td style="color:{col};font-weight:600">'
+                f'{_esc(m.classification)}</td>'
+                f'<td class="muted">{_esc(p.key)}</td>'
+                f'<td class="muted">{_esc(m.source)}</td></tr>')
+        parts.append("</tbody></table>")
+
+    if gaps:
+        parts.append("<h2>completeness gaps</h2><ul>")
+        for g in gaps:
+            parts.append(f"<li>{_esc(g)}</li>")
+        parts.append("</ul>")
+
+    parts.append(
+        '<footer>Generated by sfdc-autoprobe. Read-only reconnaissance; '
+        'all data from recorded responses. Treat object names, counts and '
+        'file contents as sensitive.</footer>')
+
+    body = "\n".join(parts)
+    return (f"<!doctype html><html lang=\"en\"><head>"
+            f"<meta charset=\"utf-8\">"
+            f"<meta name=\"viewport\" content=\"width=device-width,"
+            f"initial-scale=1\">"
+            f"<title>sfdc-autoprobe · {_esc(run.seed)}</title>"
+            f"<style>{_REPORT_CSS}</style></head>"
+            f"<body><div class=\"wrap\">{body}</div></body></html>")
+
+
+def write_html_report(run: Run, out: Path, gaps: list[str]) -> None:
+    (out / "report.html").write_text(_report_html(run, gaps), encoding="utf-8")
 
 
 def write_outputs(run: Run, graph: dict, out: Path) -> None:

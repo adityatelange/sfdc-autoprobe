@@ -221,6 +221,19 @@ def main() -> int:
         checks["findings"] = any(f["rule"] == "GUEST_ROWS" for f in findings)
         checks["debug mode finding"] = any(
             f["rule"] == "DEBUG_MODE_ENABLED" for f in findings)
+
+        # HTML report: self-contained, parses, carries findings + a verdict
+        report = (out / "report.html").read_text(encoding="utf-8")
+        from html.parser import HTMLParser
+        HTMLParser().feed(report)              # raises on malformed markup
+        checks["report written"] = report.startswith("<!doctype html>")
+        checks["report findings"] = ("GUEST_ROWS" in report
+                                     and "badge b-Critical" in report)
+        # no external resources: inline <style>, no remote link/script
+        checks["report self-contained"] = (
+            "<style>" in report
+            and "<script" not in report
+            and 'rel="stylesheet"' not in report)
         run_main = json.load((out / "run.json").open())
         checks["data api"] = any(
             (p.get("access") or {}).get("data_api_objects") == 3

@@ -35,7 +35,8 @@ from .state import DEFAULT_STATE, load as state_load, lookup, record, save as st
 from .client import BudgetExceeded, Fetcher, HostNotAllowed, PrefixInfo, Run
 from .discovery import bootstrap_routes, from_page, from_sitemaps
 from .outputs import (build_graph, compare, completeness, findings,
-                    load_baseline, write_diff, write_outputs)
+                    load_baseline, write_diff, write_html_report,
+                    write_outputs)
 from .history import history_samples
 from .objects import (access_paths, counts, fields, files, sample_records,
                       set_debug_mode, site_map)
@@ -263,8 +264,8 @@ def _print_summary(run: Run, out: Path, gaps: list[str], elapsed: float,
             console.print(f"  [warn]-[/] {escape(g)}")
     console.print()
     console.print(f"[muted]→[/] {escape(str(out))}[muted]/[/]", soft_wrap=True)
-    console.print("  [muted]run.json  matrix.csv  methods.csv  findings.json  "
-                  "map.md  evidence.jsonl[/]")
+    console.print("  [muted]report.html  run.json  matrix.csv  methods.csv  "
+                  "findings.json  map.md  evidence.jsonl[/]")
 
 
 def load_scope(path: str) -> set[str]:
@@ -584,6 +585,7 @@ def _run() -> int:
     findings(run)
     gaps = completeness(run)
     write_outputs(run, graph, out)
+    write_html_report(run, out, gaps)
 
     diff_summary = None
     if args.compare:
