@@ -23,11 +23,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
+from rich import box
+from rich.columns import Columns
 from rich.console import Console
 from rich.markup import escape
+from rich.progress import (BarColumn, Progress, SpinnerColumn, TextColumn,
+                           TimeElapsedColumn)
+from rich.rule import Rule
 from rich.table import Table
 from rich.theme import Theme
 from rich.tree import Tree
+from rich_argparse import RawDescriptionRichHelpFormatter
 
 from .apex import class_oracle, enumerate_all, probe_reads
 from .aura import defs_from_file, harvest_defs, load_lines, parse_bundles
@@ -186,6 +192,27 @@ def _prefix_line(p: PrefixInfo) -> str:
     return " ".join(parts)
 
 
+def _object_table(p: PrefixInfo) -> Table:
+    """Per-prefix object matrix as a rich table: fixed columns, verdict colour,
+    right-justified counts, and one flexible note column that takes the width.
+    Same ordering as the HTML report (most rows first, then name)."""
+    t = Table(box=box.SIMPLE_HEAD, show_edge=False, pad_edge=False,
+              header_style="muted", padding=(0, 2), expand=True)
+    t.add_column("object", style="accent", no_wrap=True)
+    t.add_column("verdict", no_wrap=True)
+    t.add_column("count", justify="right", no_wrap=True,
+                 style="bold")
+    t.add_column("note", style="muted", overflow="fold", ratio=1)
+    for o, v in sorted(p.objects.items(),
+                       key=lambda kv: (-(kv[1].count or 0), kv[0])):
+        label = VERDICT_LABEL.get(v.verdict, v.verdict)
+        color = VERDICT_COLOR.get(v.verdict, "white")
+        t.add_row(escape(o), f"[{color}]{escape(label)}[/]",
+                  "" if v.count is None else str(v.count),
+                  escape(v.note or ""))
+    return t
+
+
 def _print_summary(run: Run, out: Path, gaps: list[str], elapsed: float,
                    verbose: bool) -> None:
     techs = Counter(p.tech for p in run.prefixes)
@@ -247,6 +274,17 @@ def _print_summary(run: Run, out: Path, gaps: list[str], elapsed: float,
         if p.errors:
             console.print(f"  [bad]![/] [bold]{escape(p.key)}[/]: "
                           + escape("; ".join(p.errors[:3])))
+    if verbose:
+        # Object matrix per prefix: a heading line, then an evenly spaced table.
+        for p in run.prefixes:
+            if not p.objects:
+                continue
+            console.print()
+            meta = escape(p.tech) + (f" · {escape(p.org)}" if p.org else "")
+            console.print(Rule(
+                f"[heading]{escape(p.key)}[/]  [muted]{meta}[/]",
+                style="rule.line", align="left"))
+            console.print(_object_table(p))
     if verbose and run.findings:
         # Group findings under a node per severity (most severe first) so the
         # eye reads them by risk tier instead of scanning a flat table.
@@ -317,6 +355,19 @@ def load_allow(path: str) -> set[str]:
 
 
 def _run() -> int:
+    # Theme the rich help so it matches the rest of the TUI: coloured group
+    # titles, option flags, and metavars instead of a flat monochrome wall.
+    fmt = RawDescriptionRichHelpFormatter
+    fmt.styles.update({
+        "argparse.groups": "bold cyan",
+        "argparse.args": "green",
+        "argparse.metavar": "dim cyan",
+        "argparse.prog": "bold",
+        "argparse.help": "default",
+        "argparse.syntax": "bold",
+    })
+    fmt.group_name_formatter = str  # keep group titles lowercase as written
+
     ap = argparse.ArgumentParser(
         prog="sfdc-autoprobe",
         description="Standalone, unauthenticated Salesforce Experience Cloud "
@@ -328,7 +379,7 @@ def _run() -> int:
                "--probe-read --allow-list reads.txt\n"
                "\noutput: a run-<host>_<epoch>/ dir with report.html, run.json,"
                " matrix.csv, findings.json and more.",
-        formatter_class=argparse.RawDescriptionHelpFormatter)
+        formatter_class=fmt)
 
     g = ap.add_argument_group("target")
     g.add_argument("--seed", required=True, metavar="URL",
@@ -511,12 +562,15 @@ def _run() -> int:
     prefixes = prefixes[: args.max_prefixes]
     run.notes.append(f"prefixes: {prefixes}")
     if not args.quiet and args.discover:
-        shown = prefixes[:20]
-        more = "" if len(prefixes) <= 20 else f" (+{len(prefixes) - 20})"
+        shown = prefixes[:40]
+        more = [] if len(prefixes) <= 40 else [f"[muted]+{len(prefixes)-40}[/]"]
         console.print(f"[bold]discovery[/] [bold]{len(found)}[/] prefixes "
                       f"from {len(pages)} sitemap pages")
-        console.print("          [dim]" + escape("  ".join(shown) + more)
-                      + "[/]")
+        # Columns packs the prefixes into aligned, terminal-width columns
+        # instead of one long space-joined line that truncates off-screen.
+        console.print(Columns(
+            [f"[accent]{escape(s)}[/]" for s in shown] + more,
+            padding=(0, 2), expand=False))
 
     if args.fast:
         args.no_oracle = True
@@ -562,21 +616,32 @@ def _run() -> int:
 
     started = time.monotonic()
     interrupted = False
-    # A live spinner naming the current prefix/phase + request count, so a slow
-    # phase reads as "working" instead of a hang. Auto-disabled when output is
-    # not a TTY (pipes/CI) and under --quiet.
-    status = console.status("", spinner="dots")
+    # A live progress bar: one step per prefix, with a description naming the
+    # current prefix/phase and the running request count, so a slow phase reads
+    # as "working" instead of a hang. Auto-disabled when output is not a TTY
+    # (pipes/CI) and under --quiet, in which case phase()/advance are no-ops.
     use_status = not args.quiet and console.is_terminal
+    progress = Progress(
+        SpinnerColumn(style="probe"),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(bar_width=24, style="rule.line", complete_style="good",
+                  finished_style="good"),
+        TextColumn("[muted]{task.completed}/{task.total}[/]"),
+        TimeElapsedColumn(),
+        console=console, transient=True, disable=not use_status)
+    task = progress.add_task("starting", total=len(prefixes))
 
     def phase(prefix: str, name: str) -> None:
-        if use_status:
-            cap2 = args.budget if args.budget else "unlimited"
-            status.update(f"[cyan]{escape(prefix or '/')}[/] · {name} "
-                          f"[dim](req {f.requests}/{cap2})[/]")
+        # Show the budget denominator only when a cap is actually set; with the
+        # default (--budget 0 = no cap) show a bare count, not "N/∞".
+        req = (f"req {f.requests}/{args.budget}" if args.budget
+               else f"req {f.requests}")
+        progress.update(task, description=(
+            f"[accent]{escape(prefix or '/')}[/] · {name} "
+            f"[muted]({req})[/]"))
 
     try:
-        if use_status:
-            status.start()
+        progress.start()
         for i, prefix in enumerate(prefixes, 1):
             f.bind(seed_host)
             p = PrefixInfo(host=seed_host, prefix=prefix)
@@ -654,12 +719,11 @@ def _run() -> int:
                 except Exception as exc:  # noqa: BLE001
                     p.errors.append(f"probe: {type(exc).__name__}")
 
-            if use_status:
-                status.stop()          # print the result line above the spinner
+            # Progress is a Live region; console.print lands above the bar and
+            # the bar redraws below it. Advancing marks this prefix done.
             if not args.quiet:
-                console.print(_prefix_line(p), soft_wrap=True)
-            if use_status:
-                status.start()
+                progress.console.print(_prefix_line(p), soft_wrap=True)
+            progress.advance(task)
 
     except HostNotAllowed as exc:
         err_console.print(f"[red]refused:[/] {escape(str(exc))}")
@@ -675,8 +739,7 @@ def _run() -> int:
         err_console.print("\n[yellow]interrupted[/] - writing partial results "
                           "collected so far")
     finally:
-        if use_status:
-            status.stop()
+        progress.stop()
 
     run.requests = f.requests
     graph = build_graph(run)

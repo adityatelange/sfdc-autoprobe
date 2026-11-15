@@ -9,6 +9,7 @@ authors = [{ name = "Aditya Telange" }]
 keywords = ["salesforce", "experience-cloud", "security", "reconnaissance"]
 dependencies = [
     "rich>=13.7",
+    "rich-argparse>=1.5",
 ]
 
 [project.scripts]
