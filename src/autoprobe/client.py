@@ -118,6 +118,12 @@ class Fetcher:
             cookie = sid if sid.startswith("sid=") else f"sid={sid}"
         self.t = Transport(out=out, cookie=cookie or None, **transport_kw)
         self.scheme = scheme
+        self._reset_state()
+
+    def _reset_state(self) -> None:
+        """Per-prefix mutable state. Kept separate from the shared Transport so
+        a cloned Fetcher (one per worker) starts clean without touching the
+        other workers' fwuid/context/caches."""
         self.host = ""
         self.fwuid = "x"
         self.loaded: dict = {}
@@ -127,6 +133,19 @@ class Fetcher:
         # Resolved Aura endpoint path per prefix (filled on first successful
         # call), so the candidate chain runs once, not on every request.
         self._aura_endpoint: dict[str, str] = {}
+
+    def clone(self) -> "Fetcher":
+        """A sibling Fetcher that SHARES the Transport (one rate limiter, one
+        budget counter, one cookie jar, one evidence log) but has its own
+        per-prefix state. Used to scan prefixes in parallel without the
+        fwuid/context of one prefix clobbering another."""
+        sib = object.__new__(Fetcher)
+        sib.out = self.out
+        sib.token = self.token
+        sib.t = self.t              # shared, thread-safe
+        sib.scheme = self.scheme
+        sib._reset_state()
+        return sib
 
     def bind(self, host: str) -> None:
         self.host = host

@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -82,6 +83,12 @@ class Transport:
         self.sent = 0
         self._last = 0.0
         self.log: list[dict] = []
+        # One Transport is shared across per-prefix Fetchers when --workers > 1,
+        # so the request gate (budget + throttle + counter), cookie jar, log and
+        # evidence file are touched from several threads. A single lock guards
+        # every one of those short critical sections; the slow network I/O in
+        # request() stays OUTSIDE the lock so workers actually overlap.
+        self._lock = threading.Lock()
 
         handlers = []
         if proxy:
@@ -105,24 +112,41 @@ class Transport:
             raise HostNotAllowed(f"{host} not in --scope allow-list")
 
     def _throttle(self) -> None:
+        # Caller holds self._lock. Reserve this request's slot by advancing
+        # _last to now+gap, then sleep until it (releasing the lock while
+        # sleeping so other workers can queue behind us in order). This keeps
+        # the global rate correct no matter how many workers call in.
         if self.rate > 0:
             gap = 1.0 / self.rate
-            wait = gap - (time.monotonic() - self._last)
-            if wait > 0:
+            now = time.monotonic()
+            start = max(now, self._last)
+            self._last = start + gap
+            wait = start - now
+        else:
+            self._last = time.monotonic()
+            wait = 0.0
+        if wait > 0:
+            self._lock.release()
+            try:
                 time.sleep(wait)
-        self._last = time.monotonic()
+            finally:
+                self._lock.acquire()
 
     def _gate(self, url: str) -> None:
         self._check_host(url)
-        # 0 or negative budget = no cap: the tool runs until the
-        # operator stops it (SIGINT keeps partial results).
-        if 0 < self.budget <= self.sent:
-            raise BudgetExceeded(f"budget {self.budget} exhausted")
-        self._throttle()
-        self.sent += 1
+        # Budget check, throttle and counter increment are one atomic section so
+        # concurrent workers can't oversend past the cap or skew the rate.
+        with self._lock:
+            # 0 or negative budget = no cap: the tool runs until the
+            # operator stops it (SIGINT keeps partial results).
+            if 0 < self.budget <= self.sent:
+                raise BudgetExceeded(f"budget {self.budget} exhausted")
+            self._throttle()
+            self.sent += 1
 
     def _cookie_header(self) -> str:
-        parts = [f"{k}={v}" for k, v in self.cookies.items()]
+        with self._lock:
+            parts = [f"{k}={v}" for k, v in self.cookies.items()]
         for part in (self.cookie or "").split(";"):
             part = part.strip()
             if "=" in part:
@@ -138,12 +162,13 @@ class Transport:
             values = headers.get_all("Set-Cookie") or []
         except Exception:  # noqa: BLE001
             values = []
-        for value in values:
-            first = value.split(";", 1)[0].strip()
-            if "=" in first:
-                name, val = first.split("=", 1)
-                if name:
-                    self.cookies[name] = val
+        with self._lock:
+            for value in values:
+                first = value.split(";", 1)[0].strip()
+                if "=" in first:
+                    name, val = first.split("=", 1)
+                    if name:
+                        self.cookies[name] = val
 
     def _headers(self, headers: dict | None = None) -> dict:
         hdrs = {"User-Agent": self.ua, "Accept": "*/*"}
@@ -224,18 +249,19 @@ class Transport:
     # -- evidence ---------------------------------------------------------
     def _record(self, method: str, url: str, resp: Resp) -> None:
         payload = resp.raw or (resp.body or "").encode()
-        rec = {
-            "n": self.sent, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ",
-                                                time.gmtime()),
-            "method": method, "url": url, "status": resp.status,
-            "bytes": len(payload),
-            "sha1": hashlib.sha1(payload).hexdigest() if payload else "",
-            "error": resp.error,
-        }
-        self.log.append(rec)
-        if self.out:
-            with (self.out / "evidence.jsonl").open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(rec) + "\n")
+        sha1 = hashlib.sha1(payload).hexdigest() if payload else ""
+        with self._lock:
+            rec = {
+                "n": self.sent, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                                    time.gmtime()),
+                "method": method, "url": url, "status": resp.status,
+                "bytes": len(payload), "sha1": sha1, "error": resp.error,
+            }
+            self.log.append(rec)
+            if self.out:
+                with (self.out / "evidence.jsonl").open(
+                        "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(rec) + "\n")
 
     def save(self, name: str, body: str) -> None:
         if self.out and body:

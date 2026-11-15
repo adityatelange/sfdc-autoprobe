@@ -18,6 +18,7 @@ import json
 import math
 import shlex
 import sys
+import threading
 import time
 from collections import Counter
 from datetime import datetime, timezone
@@ -464,6 +465,10 @@ def _run() -> int:
                         " run until the operator stops it")
     g.add_argument("--rate", type=non_negative_float, default=5.0, metavar="R",
                    help="requests/second; 0 disables throttling (default 5)")
+    g.add_argument("--workers", type=positive_int, default=1, metavar="N",
+                   help="scan up to N prefixes in parallel (default 1 = "
+                        "serial); the global --rate and --budget still apply "
+                        "across all workers")
     g.add_argument("--timeout", type=positive_int, default=20, metavar="S",
                    help="per-request socket timeout, seconds (default 20)")
     g.add_argument("--proxy", default=None, metavar="URL",
@@ -669,99 +674,137 @@ def _run() -> int:
         console=console, transient=True, disable=not use_status)
     task = progress.add_task("starting", total=len(prefixes))
 
+    n_pfx = len(prefixes)
+    done_count = [0]
+    progress_lock = threading.Lock()
+
     def phase(prefix: str, name: str) -> None:
-        # Show the budget denominator only when a cap is actually set; with the
-        # default (--budget 0 = no cap) show a bare count, not "N/∞".
+        # One shared progress line. With workers>1 the per-prefix phase text is
+        # less meaningful (several run at once), so we show the active prefix
+        # plus overall done/total and the global request count.
         req = (f"req {f.requests}/{args.budget}" if args.budget
                else f"req {f.requests}")
-        progress.update(task, description=(
-            f"[accent]{escape(prefix or '/')}[/] · {name} "
-            f"[muted]({req})[/]"))
+        with progress_lock:
+            progress.update(task, description=(
+                f"[accent]{escape(prefix or '/')}[/] · {name} "
+                f"[muted]({req})[/]"))
+
+    def scan_prefix(i: int, prefix: str, fetch, p: PrefixInfo) -> None:
+        """Full analysis of one prefix with its own Fetcher. Shared Transport
+        enforces rate/budget across all workers; BudgetExceeded/HostNotAllowed
+        propagate out to stop the run."""
+        fetch.bind(seed_host)
+        phase(prefix, f"classify [{i}/{n_pfx}]")
+        try:
+            classify(fetch, seed_host, prefix, p,
+                     probe_denied=args.probe_denied)
+        except (BudgetExceeded, HostNotAllowed):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            p.tech = "error"
+            p.errors.append(f"classify: {type(exc).__name__}: {exc}")
+        if p.tech == "aura":
+            try:
+                phase(prefix, "object map")
+                objects = site_map(fetch, prefix, p, extra_names=types)
+                phase(prefix, f"counts ({len(objects)} objects)")
+                counts(fetch, prefix, objects, p, max_objects=args.max_objects)
+                phase(prefix, "access paths")
+                access_paths(fetch, prefix, p,
+                             include_records=not args.counts_only)
+                if args.set_debug_mode:
+                    set_debug_mode(fetch, prefix, p,
+                                   args.set_debug_mode == "on")
+                if not args.counts_only:
+                    phase(prefix, "history + samples")
+                    history_samples(fetch, prefix, p)
+                    sample_records(fetch, prefix, p, n=args.samples)
+                if not args.no_fields:
+                    phase(prefix, "field describe")
+                    fields(fetch, prefix, p, max_describe=describe_cap)
+                if not args.no_files:
+                    phase(prefix, "file layer")
+                    files(fetch, prefix, p, force=args.force_files,
+                          body=not args.counts_only,
+                          bodies=(0 if args.fast
+                                  else max(0, args.samples)))
+                # Metadata layers that run regardless of --no-files:
+                # they read names, never records.
+                if not args.no_model:
+                    phase(prefix, "model layer")
+                    model_layer(fetch, prefix, p)
+                if args.doc_titles:
+                    phase(prefix, "doc titles")
+                    doc_titles(fetch, prefix, p, n=args.doc_titles)
+            except (BudgetExceeded, HostNotAllowed):
+                raise
+            except Exception as exc:  # noqa: BLE001
+                p.errors.append(f"objects: {type(exc).__name__}: {exc}")
+
+        if p.tech == "aura" and bundles and prefix == seed_prefix:
+            p.methods.extend(parse_bundles(bundles))
+            p.methods = list({(m.cls, m.method): m
+                              for m in p.methods}.values())
+
+        if p.tech in ("aura", "lwr", "vf"):
+            try:
+                phase(prefix, "apex descriptors")
+                enumerate_all(fetch, seed_host, prefix, p,
+                              defs=defs, components=components)
+                if p.methods and not args.no_oracle:
+                    phase(prefix, f"class oracle ({len(p.methods)} methods)")
+                    class_oracle(fetch, prefix, p, max_classes=10)
+            except (BudgetExceeded, HostNotAllowed):
+                raise
+            except Exception as exc:  # noqa: BLE001
+                p.errors.append(f"apex: {type(exc).__name__}: {exc}")
+
+        if args.probe_read and allow:
+            try:
+                phase(prefix, "read probes")
+                probe_reads(fetch, seed_host, prefix, p, allow)
+            except (BudgetExceeded, HostNotAllowed):
+                raise
+            except Exception as exc:  # noqa: BLE001
+                p.errors.append(f"probe: {type(exc).__name__}")
+
+        # Progress is a Live region; console.print lands above the bar and the
+        # bar redraws below it. Advancing marks this prefix done. Guarded so
+        # concurrent workers don't interleave a print with a bar redraw.
+        with progress_lock:
+            if not args.quiet:
+                progress.console.print(_prefix_line(p), soft_wrap=True)
+            done_count[0] += 1
+            progress.advance(task)
+
+    # Pre-create one PrefixInfo per prefix in order, so run.prefixes keeps
+    # prefix order no matter which worker finishes first.
+    pinfos = [PrefixInfo(host=seed_host, prefix=pfx) for pfx in prefixes]
+    run.prefixes.extend(pinfos)
 
     try:
         progress.start()
-        for i, prefix in enumerate(prefixes, 1):
-            f.bind(seed_host)
-            p = PrefixInfo(host=seed_host, prefix=prefix)
-            # Keep the partial record even if classify hits the budget cap.
-            run.prefixes.append(p)
-            phase(prefix, f"classify [{i}/{len(prefixes)}]")
-            try:
-                classify(f, seed_host, prefix, p,
-                         probe_denied=args.probe_denied)
-            except BudgetExceeded:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                p.tech = "error"
-                p.errors.append(f"classify: {type(exc).__name__}: {exc}")
-            if p.tech == "aura":
+        if args.workers <= 1:
+            for i, prefix in enumerate(prefixes, 1):
+                scan_prefix(i, prefix, f, pinfos[i - 1])
+        else:
+            # One Fetcher per worker thread, each sharing the one Transport
+            # (shared rate limiter + budget + cookie jar + evidence log).
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+            workers = min(args.workers, n_pfx)
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = {
+                    pool.submit(scan_prefix, i, prefix, f.clone(),
+                                pinfos[i - 1]): i
+                    for i, prefix in enumerate(prefixes, 1)}
                 try:
-                    phase(prefix, "object map")
-                    objects = site_map(f, prefix, p, extra_names=types)
-                    phase(prefix, f"counts ({len(objects)} objects)")
-                    counts(f, prefix, objects, p, max_objects=args.max_objects)
-                    phase(prefix, "access paths")
-                    access_paths(f, prefix, p,
-                                 include_records=not args.counts_only)
-                    if args.set_debug_mode:
-                        set_debug_mode(f, prefix, p,
-                                       args.set_debug_mode == "on")
-                    if not args.counts_only:
-                        phase(prefix, "history + samples")
-                        history_samples(f, prefix, p)
-                        sample_records(f, prefix, p, n=args.samples)
-                    if not args.no_fields:
-                        phase(prefix, "field describe")
-                        fields(f, prefix, p, max_describe=describe_cap)
-                    if not args.no_files:
-                        phase(prefix, "file layer")
-                        files(f, prefix, p, force=args.force_files,
-                              body=not args.counts_only,
-                              bodies=(0 if args.fast
-                                      else max(0, args.samples)))
-                    # Metadata layers that run regardless of --no-files:
-                    # they read names, never records.
-                    if not args.no_model:
-                        phase(prefix, "model layer")
-                        model_layer(f, prefix, p)
-                    if args.doc_titles:
-                        phase(prefix, "doc titles")
-                        doc_titles(f, prefix, p, n=args.doc_titles)
-                except BudgetExceeded:
+                    for fut in as_completed(futs):
+                        fut.result()      # re-raise worker exceptions here
+                except (BudgetExceeded, HostNotAllowed):
+                    # Stop handing out work; let in-flight prefixes settle.
+                    for fut in futs:
+                        fut.cancel()
                     raise
-                except Exception as exc:  # noqa: BLE001
-                    p.errors.append(f"objects: {type(exc).__name__}: {exc}")
-
-            if p.tech == "aura" and bundles and prefix == seed_prefix:
-                p.methods.extend(parse_bundles(bundles))
-                p.methods = list({(m.cls, m.method): m
-                                  for m in p.methods}.values())
-
-            if p.tech in ("aura", "lwr", "vf"):
-                try:
-                    phase(prefix, "apex descriptors")
-                    enumerate_all(f, seed_host, prefix, p,
-                                  defs=defs, components=components)
-                    if p.methods and not args.no_oracle:
-                        phase(prefix, f"class oracle ({len(p.methods)} methods)")
-                        class_oracle(f, prefix, p, max_classes=10)
-                except BudgetExceeded:
-                    raise
-                except Exception as exc:  # noqa: BLE001
-                    p.errors.append(f"apex: {type(exc).__name__}: {exc}")
-
-            if args.probe_read and allow:
-                try:
-                    phase(prefix, "read probes")
-                    probe_reads(f, seed_host, prefix, p, allow)
-                except Exception as exc:  # noqa: BLE001
-                    p.errors.append(f"probe: {type(exc).__name__}")
-
-            # Progress is a Live region; console.print lands above the bar and
-            # the bar redraws below it. Advancing marks this prefix done.
-            if not args.quiet:
-                progress.console.print(_prefix_line(p), soft_wrap=True)
-            progress.advance(task)
 
     except HostNotAllowed as exc:
         err_console.print(f"[red]refused:[/] {escape(str(exc))}")
