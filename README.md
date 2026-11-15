@@ -20,7 +20,9 @@ uv run sfdc-autoprobe \
 - `--seed` takes the host **root** (or any prefix) - discovery finds the rest.
 - `--discover` walks `robots.txt` → sitemap index → `sitemap-view-N.xml` →
   page hints → bootstrap routes.
-- `--fast` makes it cheaper (no oracle, 3 describes, 20 objects). Drop it for a
+- `--fast` makes it cheaper (no oracle, 3 describes, 20 objects). It does **not**
+  suppress file bodies: 5 bodies per site (smallest first, each ≤1 MB) are still
+  saved unless you add `--counts-only` or `--no-files`. Drop `--fast` for a
   full pass; the command above is the full one.
 - `--proxy http://127.0.0.1:8080` if you want Burp in the path.
 - `--sid "$SID" --token "$AURA_TOKEN"` to reuse an existing authenticated
@@ -41,9 +43,12 @@ sfdc-autoprobe --seed https://host/ --authorized --discover --insecure
    `apiNamesToKeyPrefixes` + `supportedEntities`, REST `/sobjects`, all
    `EntityDefinition` pages, `--types FILE`)
 3. count matrix - one verdict per object, never an empty cell:
-   `n` (guest-readable, has rows), `0` (readable but empty), `not_in_schema`
-   (object absent from this site's schema), `no_access` (exists, guest
-   blocked), `error` (query failed). The terminal summary shows these as
+   `n` (countable by the guest, totalCount>0 - note: this counts, rows are
+   still not retained at this stage), `0` (countable but empty),
+   `not_in_schema` (object absent from this site's schema), `no_access`
+   (exists, guest blocked - today this class also swallows the
+   `OPERATION_TOO_LARGE` cost guardrail; see Known limitations),
+   `error` (query failed). The terminal summary shows these as
    `with_rows` / `empty` / `absent` / `blocked` / `error`; `matrix.csv` keeps
    the raw codes.
 4. describe fields for rows>0 or PII-suggestive names
@@ -80,7 +85,7 @@ silent `methods=0`. `--probe-read` on a VF/other prefix records `probe_skipped`.
 
 | Query | What comes back | Stored |
 | --- | --- | --- |
-| object counts | `first:1 { totalCount }` - **no nodes** | count only |
+| object counts | `first:1 { totalCount }` - **no nodes** | count only; a `count>0` row means "countable", rows are not proven |
 | `EntityDefinition` | API names | names |
 | field describe | field metadata | names |
 | file layer | `ContentVersion(first:5)` metadata | id/name/size |
@@ -106,6 +111,28 @@ For zero record data:
 
 `--counts-only` still reads `ContentVersion` metadata (names and sizes) but never
 requests the body.
+
+## Known limitations (2026-11-08, code review)
+
+- **A count is not a read.** Counting is `totalCount`-only, so an object with
+  `totalCount>0` and zero readable edges (observed: `RecordType` on one
+  prefix) can show as `n`/`with_rows` while no
+  row is actually retrievable. Planned fix: read edges alongside counts and add
+  a `countable_not_readable` verdict.
+- **`OPERATION_TOO_LARGE` is mislabeled.** The cost guardrail currently lands in
+  `no_access` / `PERMISSION_NO_ROW` with ">100k rows" in the text. It is a
+  query-cost limit, not a record count; that wording is being removed.
+- **Three shapes share one verdict.** Context-required errors
+  (`SObjectException: We couldn't find the record`, e.g. `ContentFolderItem`,
+  `FeedItem`), true ACL refusals and transport `DROPPED` states are all
+  `no_access`/`error`. Typed verdicts are planned.
+- **Transient verdicts are not retested.** `EmailMessageRelation` returned
+  `DROPPED` in one sweep and `OPERATION_TOO_LARGE` three of three times on
+  immediate retests of the same prefix. A 3-attempt backoff retest is planned.
+- **The denial marker is stored as a file.** A refused `VersionData` decodes to
+  the 19-byte ASCII string `There was an error.` (28 base64 chars); today it is
+  written out with `kind=unknown`. It should be recorded `denied_body`.
+- **`--fast` still saves bodies** (see the scan section above).
 
 ## Aura component definitions - automatic on tested sites
 
@@ -153,7 +180,7 @@ A saved `auraCmpDef` bundle works the same way with `--bundles capture.js`.
 | `--user-agent UA` | HTTP User-Agent (default `sfdc-autoprobe/1.0`) |
 | `--sid SID` | SID cookie for an authenticated read-only run |
 | `--token TOKEN` | Aura token for an authenticated Aura run |
-| `--fast` | no oracle, 3 describes, 20 objects |
+| `--fast` | no oracle, 3 describes, 20 objects (file bodies still saved unless `--counts-only`/`--no-files`) |
 | `--no-fields`, `--no-files`, `--no-oracle` | skip layers |
 | `--force-files` | query `ContentVersion`/`VersionData` even at count 0 |
 | `--samples N` | records/bodies saved per accessible object (default 5) |
@@ -198,7 +225,8 @@ Exit codes: `0` complete, `2` refused (no `--authorized`, scope mismatch,
   Only `read` **and** allow-listed names are ever invoked, with `{}`.
 - Class existence is tested with a non-existent method name - an oracle, not an
   execution.
-- One file body per site, ≤1 MB, magic-byte classification.
+- Up to 5 file bodies per site, ≤1 MB each, smallest first, magic-byte
+  classification.
 - Debug mode is read by default (`DEBUG_MODE_ENABLED` if already on). The
   opt-in `--set-debug-mode on/off` flag calls `RecordUiController.updateRecord`
   for that single field and requires `--scope`; it is never automatic.
@@ -226,28 +254,26 @@ uv run python tests/test_units.py      # 119 checks, no network
 ## Layout
 
 ```
-autoprobe/                 the scanner (this package)
-├── pyproject.toml         uv/pip metadata, console script
-├── README.md              this file
+autoprobe/                       this package
+├── pyproject.toml               uv/pip metadata, console script
+├── README.md                    this file
 ├── .gitignore
 ├── src/autoprobe/
-│   ├── cli.py             arguments + orchestration
-│   ├── http.py            stdlib transport: proxy, TLS, rate, budget, evidence
-│   ├── client.py          Fetcher: Aura + GraphQL helpers, method classifier
-│   ├── discovery.py       robots, sitemaps, routes, LWR views
-│   ├── classify.py        prefix verdict: aura | lwr | vf | denied | dead
-│   ├── objects.py         object map, count matrix, fields, file layer
-│   ├── history.py         typed history rows (OldvalString/NewvalString)
-│   ├── aura.py            route table, pageLoader, def fetch, bundle parse
-│   ├── apex.py            descriptors, class oracle, allow-listed reads
-│   ├── outputs.py         graph, matrix/methods csv, findings, diff
-│   └── state.py           per-site capture registry
+│   ├── cli.py                   arguments + orchestration
+│   ├── http.py                  stdlib transport: proxy, TLS, rate, budget, evidence
+│   ├── client.py                Fetcher: Aura + GraphQL helpers, method classifier
+│   ├── discovery.py             robots, sitemaps, routes, LWR views
+│   ├── classify.py              prefix verdict: aura | lwr | vf | denied | dead
+│   ├── objects.py               object map, count matrix, fields, file layer
+│   ├── history.py               typed history rows (OldvalString/NewvalString)
+│   ├── aura.py                  route table, pageLoader, def fetch, bundle parse
+│   ├── apex.py                  descriptors, class oracle, allow-listed reads
+│   ├── outputs.py               graph, matrix/methods csv, findings, diff
+│   └── state.py                 per-site capture registry
 └── tests/
-    ├── mock_server.py     local Experience Cloud mock
-    ├── test_smoke.py      40 end-to-end checks, no external traffic
-    └── test_units.py      119 unit checks, no network
-├── legacy/                    older one-off scripts, not part of the package
-└── bin/                       shared venv (python, uv tooling)
+    ├── mock_server.py           local Experience Cloud mock
+    ├── test_smoke.py            40 end-to-end checks, no external traffic
+    └── test_units.py            119 unit checks, no network
 ```
 
 Every run writes to `<--out>_<epoch>` (default `run-<host>_<epoch>`), e.g.
