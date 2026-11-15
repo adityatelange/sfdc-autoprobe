@@ -179,7 +179,7 @@ A saved `auraCmpDef` bundle works the same way with `--bundles capture.js`.
 | --- | --- |
 | `--seed URL` | start host/prefix (root is fine) |
 | `--authorized` | **required** acknowledgement that you may test the target |
-| `--scope FILE` | optional host allow-list; seed must be in it |
+| `--scope FILE` | host allow-list; default is the seed host alone (all traffic already binds to the seed host; the file only widens to multi-host farms) |
 | `--discover` / `--depth N` | sitemap recursion |
 | `--max-prefixes`, `--max-objects` | hard caps |
 | `--budget N` | hard request cap; `0` (default) = no cap, run until you stop it; a truncated run exits `3` with a completeness gap only when you set a cap |
@@ -278,7 +278,7 @@ Done (already shipped in this release): model layer
 | # | Item | Note |
 | --- | --- | --- |
 | 1 | Multi-context `VersionData` retry | on denial, retry the body with the community-app context harvested from the page; the guest context can deny where the community context returns the body |
-| 2 | Scope guard | before the tool leaves this repo make `--authorized` + `--scope` mandatory |
+| 2 | Scope posturing | `--authorized` stays required; the default scope is now the seed host automatically (no flag needed for a single hostname). `--set-debug-mode` still demands an explicit `--scope` |
 | 3 | `--bundle-map` | defs per prefix; `--bundles` is seed-only today |
 | 4 | Descriptor re-test on stubborn sites | a site may still refuse `auraCmpDef` for generated `_def` ids; retest it with the new pageLoader path |
 ~~5~~ Aura liveness probe on `denied` prefixes - `--probe-denied` runs one `getConfigData` on a login-gated prefix; a live reply promotes the prefix to a full pass and raises the `LOGIN_GATED_AURA` finding.

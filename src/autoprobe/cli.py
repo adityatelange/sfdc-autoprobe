@@ -319,7 +319,7 @@ def _run() -> int:
     g.add_argument("--authorized", action="store_true",
                    help="required: acknowledge you may test this target")
     g.add_argument("--scope", default="", metavar="FILE",
-                   help="file of allowed hostnames; seed must be in it")
+                   help="host allow-list; default is the seed host alone")
 
     g = ap.add_argument_group("discovery")
     g.add_argument("--discover", action="store_true",
@@ -427,8 +427,10 @@ def _run() -> int:
     parsed = urlparse(args.seed)
     seed_host = parsed.netloc or (parsed.hostname or "")
     scope_host = parsed.hostname or ""
-    allow_hosts = load_scope(args.scope) if args.scope else None
-    if allow_hosts is not None and scope_host not in allow_hosts:
+    # Default scope: the tool is bounded to exactly the seed host.
+    # --scope only widens it to an explicit allow-list of hosts.
+    allow_hosts = load_scope(args.scope) if args.scope else {scope_host}
+    if scope_host not in allow_hosts:
         err_console.print(f"[red]refusing:[/] {escape(scope_host)} not in "
                           "--scope")
         return 2

@@ -669,6 +669,21 @@ def test_denial_marker() -> int:
     return 5
 
 
+def test_default_scope_seed_host() -> int:
+    """Without --scope, traffic binds to exactly the seed host."""
+    import tempfile
+    from autoprobe.http import HostNotAllowed, Transport
+    with tempfile.TemporaryDirectory() as td:
+        t = Transport(out=Path(td), allow_hosts={"seed.example.com"})
+        try:
+            t._check_host("https://other.example.org/x")
+            raise AssertionError("off-host probe not blocked by default scope")
+        except HostNotAllowed:
+            pass
+        t._check_host("https://seed.example.com/x")
+    return 2
+
+
 def test_budgetless_transport() -> int:
     """budget 0 (or negative) disables the cap entirely; positives still gate."""
     import tempfile
@@ -788,6 +803,7 @@ def main() -> int:
     for fn in (test_classify_method, test_oracle_state,
                test_unsupported_layers, test_oracle_finding,
                test_cli_bounds, test_verdict_typing, test_budgetless_transport,
+               test_default_scope_seed_host,
                test_denial_marker, test_error_attribution,
                test_malformed_aura, test_proxy_wiring,
                test_probe_outcome, test_pageloader_attrs,
