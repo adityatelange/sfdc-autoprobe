@@ -5,6 +5,7 @@ import base64
 import json
 import json
 import re
+import time
 
 from .client import (BudgetExceeded, Fetcher, HostNotAllowed, PrefixInfo,
                      Verdict, short)
@@ -19,6 +20,81 @@ STANDARD_OBJECTS = [
 ]
 DATA_SUFFIXES = ("__c", "__History", "__Share", "__ChangeEvent", "__Feed")
 BATCH = 10  # Salesforce data-fetcher limit
+
+# Verdict model: one class per observed failure shape, so nothing gets
+# conflated under a single `no_access`:
+#   not_in_schema             FieldUndefined: object absent from RecordQuery
+#   cost_guardrail            OPERATION_TOO_LARGE / exceeded-100000 cost limit
+#   context_required          SObjectException "couldn't find the record"
+#   countable_not_readable    totalCount > 0 while the same read returns no edges
+#   transport_dropped         empty/unparseable response (Aura action dropped)
+#   no_access                 a true refusal none of the above names explains
+V_N = "n"
+V_ZERO = "0"
+V_NOT_IN_SCHEMA = "not_in_schema"
+V_NO_ACCESS = "no_access"
+V_ERROR = "error"
+V_COST_GUARDRAIL = "cost_guardrail"
+V_CONTEXT_REQUIRED = "context_required"
+V_TRANSPORT_DROPPED = "transport_dropped"
+V_COUNT_ONLY = "countable_not_readable"
+TRANSIENT_VERDICTS = frozenset({V_ERROR, V_TRANSPORT_DROPPED})
+
+
+def _count_query(obj: str) -> str:
+    """Count and, in the same read, prove rows are actually readable."""
+    return ("query q { uiapi { query { %s(first:1) { totalCount "
+            "edges { node { Id } } } } } }" % obj)
+
+
+def classify_cell(obj: str, node, err_msgs: list) -> Verdict:
+    """Turn one object's count response into a typed verdict.
+
+    The server's own words decide first; shape reasoning comes after, because a
+    count alone never proves readability. Without an `edges` key in the node
+    (older server shapes) the count-based verdict is kept as before.
+    """
+    msg = " ".join(str(x) for x in err_msgs).strip()
+    if msg:
+        if "FieldUndefined" in msg:
+            return Verdict(obj, V_NOT_IN_SCHEMA, note="FieldUndefined")
+        if ("OPERATION_TOO_LARGE" in msg
+                or "exceeded 100000" in msg.replace(",", "")):
+            return Verdict(obj, V_COST_GUARDRAIL, note=short(msg, 90))
+        if "couldn't find the record" in msg:
+            return Verdict(obj, V_CONTEXT_REQUIRED,
+                           note="record not addressable without a parent")
+    if isinstance(node, dict):
+        tc = node.get("totalCount")
+        raw = node.get("edges")
+        readable = len(raw) if isinstance(raw, list) else None
+        if isinstance(tc, int):
+            if readable == 0:
+                if tc > 0:
+                    return Verdict(obj, V_COUNT_ONLY, count=tc, edges=0,
+                                   note="totalCount present, rows refused")
+                return Verdict(obj, V_ZERO, count=tc, edges=0)
+            if readable is None:
+                return Verdict(obj, V_N if tc > 0 else V_ZERO, count=tc)
+            return Verdict(obj, V_N, count=tc, edges=readable)
+        if readable:
+            return Verdict(obj, V_N, edges=readable)
+        if readable == 0:
+            return Verdict(obj, V_ZERO, edges=0)
+    if msg:
+        return Verdict(obj, V_NO_ACCESS, note=short(msg, 90))
+    return Verdict(obj, V_ERROR, note="no count in response")
+
+
+def _single_count(f: Fetcher, prefix: str, obj: str) -> Verdict:
+    """Count one object alone; also the retry path for transient verdicts."""
+    value = f.gql(prefix, _count_query(obj))
+    block = ((((value or {}).get("data") or {}).get("uiapi") or {})
+             .get("query") or {})
+    errs = (value or {}).get("errors") or []
+    obj_errs = _errors_for_object(errs, obj)
+    msgs = [str(e.get("message", "")) for e in obj_errs]
+    return classify_cell(obj, block.get(obj), msgs)
 
 MAGIC = {
     b"\xff\xd8\xff": "jpeg", b"\x89PNG\r\n\x1a\n": "png",
@@ -228,55 +304,55 @@ def _errors_for_object(errs: list, obj: str) -> list:
 
 
 def counts(f: Fetcher, prefix: str, objects: list[str], out: PrefixInfo,
-           max_objects: int = 60) -> None:
+           max_objects: int = 60, retries: int = 3) -> None:
+    """Verdict per object: typed, edges-aware, with solo retries.
+
+    The batch read carries `edges` next to `totalCount`, so a count with no
+    readable rows is visible as `countable_not_readable` instead of looking
+    like exposure. Anything transient is retried alone up to `retries` times;
+    a deterministic drop keeps `transport_dropped` rather than an error.
+    """
     priority = [o for o in ("ContentDocument", "ContentVersion", "Attachment")
                 if o in objects]
     rest = [o for o in objects if o not in priority]
     todo = (priority + rest)[:max_objects]
-    whole_fail = False
 
     for chunk in [todo[i:i + BATCH] for i in range(0, len(todo), BATCH)]:
         q = ("query q { uiapi { query { "
-             + " ".join(f"{o}(first:1) {{ totalCount }}" for o in chunk)
-             + " } } }")
+             + " ".join(_count_query(o) for o in chunk) + " } } }")
         value = f.gql(prefix, q)
-        block = (((value or {}).get("data") or {}).get("uiapi") or {}).get("query") or {}
+        block = ((((value or {}).get("data") or {}).get("uiapi") or {})
+                 .get("query") or {})
         errs = (value or {}).get("errors") or []
         if not block and not errs:
             for o in chunk:
-                out.objects[o] = Verdict(o, "error", note="no response")
+                out.objects[o] = Verdict(o, V_TRANSPORT_DROPPED,
+                                         note="empty batch response")
             continue
         for o in chunk:
-            node = block.get(o)
-            if isinstance(node, dict) and isinstance(node.get("totalCount"), int):
-                c = node["totalCount"]
-                out.objects[o] = Verdict(o, "n" if c > 0 else "0", count=c)
-                continue
             obj_errs = _errors_for_object(errs, o)
-            msg = " ".join(str(e.get("message", "")) for e in obj_errs)
-            if obj_errs and "FieldUndefined" in msg:
-                out.objects[o] = Verdict(o, "not_in_schema", note="FieldUndefined")
-            elif obj_errs and "OPERATION_TOO_LARGE" in msg:
-                out.objects[o] = Verdict(o, "no_access", note="OPERATION_TOO_LARGE")
-            elif not obj_errs and errs:
-                out.objects[o] = Verdict(o, "error", note="batch failed")
-                whole_fail = True
-            else:
-                out.objects[o] = Verdict(o, "no_access", note=short(msg, 90))
+            msgs = [str(e.get("message", "")) for e in obj_errs]
+            out.objects[o] = classify_cell(o, block.get(o), msgs)
 
-    if whole_fail:
-        for o, v in list(out.objects.items()):
-            if v.verdict != "error":
-                continue
-            q = f"query q {{ uiapi {{ query {{ {o}(first:1) {{ totalCount }} }} }} }}"
-            value = f.gql(prefix, q)
-            node = ((((value or {}).get("data") or {}).get("uiapi") or {})
-                    .get("query") or {}).get(o) or {}
-            c = node.get("totalCount")
-            if isinstance(c, int):
-                out.objects[o] = Verdict(o, "n" if c > 0 else "0", count=c)
-            else:
-                out.objects[o] = Verdict(o, "no_access", note="no count")
+    transient = [o for o, v in out.objects.items()
+                 if v.verdict in TRANSIENT_VERDICTS]
+    for o in transient:
+        best: Verdict | None = None
+        for attempt in range(max(1, retries)):
+            try:
+                got = _single_count(f, prefix, o)
+            except (BudgetExceeded, HostNotAllowed):
+                raise
+            except Exception as exc:  # noqa: BLE001
+                got = Verdict(o, V_ERROR, note=type(exc).__name__)
+            if got.verdict not in TRANSIENT_VERDICTS:
+                best = got
+                break
+            best = got
+            if attempt + 1 < max(1, retries):
+                time.sleep(0.4 * (attempt + 1))
+        if best is not None:
+            out.objects[o] = best
 
 
 SKIP_FIELDS = ("VersionData", "Body", "ContentBody", "Geolocation",

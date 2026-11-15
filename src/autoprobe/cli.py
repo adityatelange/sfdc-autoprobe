@@ -81,9 +81,16 @@ def _badge(severity: str) -> str:
 # Raw verdict/classification codes are terse; relabel them in the human summary
 # only. matrix.csv and run.json keep the original codes for machine consumers.
 VERDICT_LABEL = {"n": "with_rows", "0": "empty", "not_in_schema": "absent",
-                 "no_access": "blocked", "error": "error"}
+                 "no_access": "blocked", "error": "error",
+                 "cost_guardrail": "guardrail",
+                 "context_required": "needs_id",
+                 "countable_not_readable": "count_only",
+                 "transport_dropped": "dropped"}
 VERDICT_COLOR = {"n": "green", "0": "dim", "not_in_schema": "yellow",
-                 "no_access": "red", "error": "red"}
+                 "no_access": "red", "error": "red",
+                 "cost_guardrail": "yellow", "context_required": "yellow",
+                 "countable_not_readable": "yellow",
+                 "transport_dropped": "dim"}
 METHOD_COLOR = {"read": "green", "write": "red", "unknown": "yellow"}
 
 
@@ -197,7 +204,9 @@ def _print_summary(run: Run, out: Path, gaps: list[str], elapsed: float,
             for k, v in sorted(techs.items())))
     grid.add_row("objects", _chips(
         verdicts, VERDICT_LABEL, VERDICT_COLOR,
-        ["n", "0", "not_in_schema", "no_access", "error"]))
+        ["n", "0", "not_in_schema", "cost_guardrail", "no_access",
+         "context_required", "countable_not_readable", "transport_dropped",
+         "error"]))
     grid.add_row("methods", _chips(
         methods, {"read": "read", "write": "write", "unknown": "unknown"},
         METHOD_COLOR, ["read", "write", "unknown"]))

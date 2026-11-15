@@ -10,10 +10,15 @@ from pathlib import Path
 from .apex import ORACLE_KNOWN_STATES
 from .client import Run
 
-VERDICTS = {"n", "0", "not_in_schema", "no_access", "error"}
+VERDICTS = {"n", "0", "not_in_schema", "no_access", "error",
+            "cost_guardrail", "context_required", "transport_dropped",
+            "countable_not_readable"}
 SEV_ORDER = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3, "Info": 4}
 VERDICT_LABEL = {"n": "with rows", "0": "empty", "not_in_schema": "absent",
-                 "no_access": "blocked", "error": "error"}
+                 "no_access": "blocked", "error": "error",
+                 "cost_guardrail": "guardrail", "context_required": "needs id",
+                 "transport_dropped": "dropped",
+                 "countable_not_readable": "count only"}
 
 
 def load_baseline(path: str) -> dict[tuple[str, str], tuple[str, int | None]]:
@@ -158,10 +163,26 @@ def findings(run: Run) -> list[dict]:
                             "where": p.key, "object": o,
                             "count": v.count,
                             "detail": f"guest totalCount={v.count}"})
-            if v.verdict == "no_access" and v.note == "OPERATION_TOO_LARGE":
-                out.append({"rule": "PERMISSION_NO_ROW", "severity": "Medium",
+            if v.verdict == "cost_guardrail":
+                out.append({"rule": "COST_GUARDRAIL", "severity": "Medium",
                             "where": p.key, "object": o,
-                            "detail": "object addressable by guest, >100k rows"})
+                            "detail": "guest-reachable, row count unproven "
+                                      "(query-cost guardrail on the count read)"})
+            if v.verdict == "countable_not_readable":
+                out.append({"rule": "COUNTABLE_NOT_READABLE", "severity": "Low",
+                            "where": p.key, "object": o, "count": v.count,
+                            "detail": f"guest counts {v.count} rows but "
+                                      "cannot read any of them"})
+            if v.verdict == "context_required":
+                out.append({"rule": "OBJECT_CONTEXT_REQUIRED", "severity": "Low",
+                            "where": p.key, "object": o,
+                            "detail": "present; needs a parent or filter the "
+                                      "guest probe does not hold"})
+            if v.verdict == "transport_dropped":
+                out.append({"rule": "TRANSPORT_BLOCKED", "severity": "Info",
+                            "where": p.key, "object": o,
+                            "detail": "Aura action dropped before execution; "
+                                      "still unreachable after retries"})
 
         write_methods = [m for m in p.methods
                           if m.classification == "write"
@@ -312,6 +333,9 @@ td.nowrap,th.nowrap{white-space:nowrap}
 .v{font-weight:600}.v-n{color:var(--good)}.v-0{color:var(--muted)}
 .v-not_in_schema{color:var(--med)}.v-no_access{color:var(--high)}
 .v-error{color:var(--crit)}
+.v-cost_guardrail{color:var(--med)}.v-context_required{color:var(--low)}
+.v-countable_not_readable{color:var(--med)}
+.v-transport_dropped{color:var(--info)}
 .tech{font-weight:600}
 .muted{color:var(--muted)}
 .empty{color:var(--muted);font-style:italic;padding:12px 0}
@@ -460,11 +484,13 @@ def write_outputs(run: Run, graph: dict, out: Path) -> None:
 
     with (out / "matrix.csv").open("w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
-        w.writerow(["site", "org", "object", "verdict", "total_count", "note"])
+        w.writerow(["site", "org", "object", "verdict", "total_count",
+                    "edges", "note"])
         for p in run.prefixes:
             for o, v in p.objects.items():
                 w.writerow([p.key, p.org, o, v.verdict,
-                            "" if v.count is None else v.count, v.note])
+                            "" if v.count is None else v.count,
+                            "" if v.edges is None else v.edges, v.note])
 
     with (out / "methods.csv").open("w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)

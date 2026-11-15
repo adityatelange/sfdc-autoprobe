@@ -28,9 +28,9 @@ from autoprobe.client import (Fetcher, MethodInfo, PrefixInfo, Run,  # noqa: E40
 from autoprobe.classify import classify  # noqa: E402
 from autoprobe.http import Resp, Transport  # noqa: E402
 from autoprobe.objects import (_errors_for_object, _save_one_body,  # noqa: E402
-                               apex_rest, classic_controllers, data_api,
-                               debug_mode, document_path, set_debug_mode,
-                               site_map)
+                               apex_rest, classic_controllers, classify_cell,
+                               data_api, debug_mode, document_path,
+                               set_debug_mode, site_map)
 from autoprobe.outputs import findings  # noqa: E402
 
 
@@ -578,6 +578,42 @@ def test_cli_bounds() -> int:
     return len(cases)
 
 
+def test_verdict_typing() -> int:
+    """One verdict per failure shape; edges decide countable vs readable."""
+    v = classify_cell("A", {"totalCount": 5, "edges": []}, [])
+    assert v.verdict == "countable_not_readable" and v.count == 5 and v.edges == 0
+    v = classify_cell("A", {"totalCount": 5,
+                            "edges": [{"node": {"Id": "x"}}]}, [])
+    assert v.verdict == "n" and v.count == 5 and v.edges == 1
+    v = classify_cell("A", {"totalCount": 0, "edges": []}, [])
+    assert v.verdict == "0" and v.edges == 0
+    v = classify_cell("A", {"totalCount": 3}, [])
+    assert v.verdict == "n" and v.edges is None
+    v = classify_cell("A", {"edges": [{"node": {"Id": "x"}}]}, [])
+    assert v.verdict == "n" and v.count is None
+    v = classify_cell(
+        "A", None,
+        ["Validation error (FieldUndefined@[uiapi/query/A]) : "
+         "Field 'A' in type 'RecordQuery' is undefined"])
+    assert v.verdict == "not_in_schema"
+    v = classify_cell(
+        "A", None,
+        ["OPERATION_TOO_LARGE: exceeded 100000 distinct ids"])
+    assert v.verdict == "cost_guardrail"
+    v = classify_cell(
+        "A", None,
+        ["ui.services.exceptions.SObjectException: We couldn't find the "
+         "record you're trying to access."])
+    assert v.verdict == "context_required"
+    v = classify_cell(
+        "A", None,
+        ["InvalidFieldException: field 'Description' can not be filtered"])
+    assert v.verdict == "no_access"
+    v = classify_cell("A", None, [])
+    assert v.verdict == "error"
+    return 10
+
+
 def test_error_attribution() -> int:
     """Structured paths beat text, and text matches whole tokens only."""
     errs = [
@@ -668,7 +704,8 @@ def main() -> int:
     total = 0
     for fn in (test_classify_method, test_oracle_state,
                test_unsupported_layers, test_oracle_finding,
-               test_cli_bounds, test_error_attribution,
+               test_cli_bounds, test_verdict_typing,
+               test_error_attribution,
                test_malformed_aura, test_proxy_wiring,
                test_probe_outcome, test_pageloader_attrs,
                test_apex_namespaces, test_probe_namespace, test_data_api,

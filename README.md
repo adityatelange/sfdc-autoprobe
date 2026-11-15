@@ -42,15 +42,17 @@ sfdc-autoprobe --seed https://host/ --authorized --discover --insecure
 2. capture the **per-site** object map (`getConfigData`/`getCurrentApp`
    `apiNamesToKeyPrefixes` + `supportedEntities`, REST `/sobjects`, all
    `EntityDefinition` pages, `--types FILE`)
-3. count matrix - one verdict per object, never an empty cell:
-   `n` (countable by the guest, totalCount>0 - note: this counts, rows are
-   still not retained at this stage), `0` (countable but empty),
-   `not_in_schema` (object absent from this site's schema), `no_access`
-   (exists, guest blocked - today this class also swallows the
-   `OPERATION_TOO_LARGE` cost guardrail; see Known limitations),
-   `error` (query failed). The terminal summary shows these as
-   `with_rows` / `empty` / `absent` / `blocked` / `error`; `matrix.csv` keeps
-   the raw codes.
+3. count matrix - one typed verdict per object, never an empty cell:
+   `n` (guest-readable rows came back with the count), `0` (countable but
+   empty), `countable_not_readable` (`totalCount>0` but zero readable rows,
+   the `RecordType` shape), `not_in_schema` (object absent from this site's
+   schema), `cost_guardrail` (`OPERATION_TOO_LARGE` cost limit: reachable,
+   row count unproven), `context_required` (present but needs a parent or
+   filter the guest does not hold), `transport_dropped` (action dropped
+   before execution; retried solo up to 3 times), `no_access` (a true refusal
+   none of the above names explains), `error` (query failed). The terminal
+   summary relabels these; `matrix.csv` keeps raw codes and an `edges`
+   column with the readable-row count.
 4. describe fields for rows>0 or PII-suggestive names
 5. file layer: `ContentDocument` **and** `ContentVersion`, plus
    `Attachment`/`Document`; inventory of 5, `VersionData` or servlet fallback,
@@ -85,7 +87,7 @@ silent `methods=0`. `--probe-read` on a VF/other prefix records `probe_skipped`.
 
 | Query | What comes back | Stored |
 | --- | --- | --- |
-| object counts | `first:1 { totalCount }` - **no nodes** | count only; a `count>0` row means "countable", rows are not proven |
+| object counts | `first:1 { totalCount edges { node { Id } } }` | count plus whether rows are actually readable (`edges`) |
 | `EntityDefinition` | API names | names |
 | field describe | field metadata | names |
 | file layer | `ContentVersion(first:5)` metadata | id/name/size |
@@ -112,26 +114,22 @@ For zero record data:
 `--counts-only` still reads `ContentVersion` metadata (names and sizes) but never
 requests the body.
 
-## Known limitations (2026-11-08, code review)
+## Known limitations (2026-11-08)
 
-- **A count is not a read.** Counting is `totalCount`-only, so an object with
-  `totalCount>0` and zero readable edges (observed: `RecordType` on one
-  prefix) can show as `n`/`with_rows` while no
-  row is actually retrievable. Planned fix: read edges alongside counts and add
-  a `countable_not_readable` verdict.
-- **`OPERATION_TOO_LARGE` is mislabeled.** The cost guardrail currently lands in
-  `no_access` / `PERMISSION_NO_ROW` with ">100k rows" in the text. It is a
-  query-cost limit, not a record count; that wording is being removed.
-- **Three shapes share one verdict.** Context-required errors
-  (`SObjectException: We couldn't find the record`, e.g. `ContentFolderItem`,
-  `FeedItem`), true ACL refusals and transport `DROPPED` states are all
-  `no_access`/`error`. Typed verdicts are planned.
-- **Transient verdicts are not retested.** `EmailMessageRelation` returned
-  `DROPPED` in one sweep and `OPERATION_TOO_LARGE` three of three times on
-  immediate retests of the same prefix. A 3-attempt backoff retest is planned.
+Fixed and no longer open: count vs readability (now decided by the
+same read and shown as `countable_not_readable` when refused), the
+`OPERATION_TOO_LARGE` mislabel (now `cost_guardrail`), three failure shapes
+sharing one verdict (now typed), and transient verdicts without retest (now
+solo 3-attempt retests).
+
+Still open:
+
 - **The denial marker is stored as a file.** A refused `VersionData` decodes to
   the 19-byte ASCII string `There was an error.` (28 base64 chars); today it is
   written out with `kind=unknown`. It should be recorded `denied_body`.
+- **Adapter-specific restrictions are not retried.** `TopicAssignment` rejects
+  the plain count read with `MALFORMED_QUERY` until the query carries
+  `first:1000` or an `EntityId` filter; the error text is the only hint.
 - **`--fast` still saves bodies** (see the scan section above).
 
 ## Aura component definitions - automatic on tested sites
@@ -203,7 +201,7 @@ A saved `auraCmpDef` bundle works the same way with `--bundles capture.js`.
 ```
 run.json          full record (maps, counts, access, files, methods, oracle)
 summary.json      counts, gaps, diff
-matrix.csv        site,object,verdict,total_count
+matrix.csv        site,object,verdict,total_count,edges
 methods.csv       site,class,method,classification,source
 findings.json     rule-based findings
 graph.json/.dot   nodes + edges
@@ -244,11 +242,86 @@ sfdc-autoprobe --seed https://host/prefix --authorized \
 Use `--set-debug-mode off` to restore it. Without `--scope` the tool refuses
 with exit `2` before sending anything.
 
+## Development status (2026-11-08)
+
+Typed verdict model shipped together with edge-aware counting and
+solo retries for transient cells.
+
+### Open items
+
+| # | Item | Note |
+| --- | --- | --- |
+| 1 | `--doc-titles N` | enumerate `Title` for `ContentDocument`/`ContentVersion` up to N per site; the titles alone separate customer identity files from assets, which five-row samples cannot do |
+| 2 | Denial-marker classifier | record `denied_body` instead of a 19-byte `unknown` file |
+| 3 | Model-layer reads | one read per prefix for `Network`, `ProcessDefinition`, `RecordType` developer names, `BusinessHours`, `AppMenuItem`, `Profile`, guest `User`; six queries, and they surface org context the count matrix cannot show |
+| 4 | Multi-context `VersionData` retry | on denial, retry the body with the community-app context harvested from the page; the guest context can deny where the community context returns the body |
+| 5 | `--fast` semantics | decide whether bodies belong in a cheap pass; today they are saved unless `--counts-only`/`--no-files` |
+| 6 | Scope guard | before the tool leaves this repo make `--authorized` + `--scope` mandatory |
+| 7 | `--bundle-map` | defs per prefix; `--bundles` is seed-only today |
+| 8 | Descriptor re-test on stubborn sites | descriptor enumeration with the new pageLoader path |
+| 9 | `TopicAssignment` retry | `first:1000` (or an `EntityId` filter) satisfies the adapter restriction; the plain read trips `MALFORMED_QUERY` |
+
+### Invariants (do not reintroduce)
+
+- GraphQL needs the `queryInput` envelope; `fwuid:"x"` triggers
+  `clientOutOfSync`; harvest the real fwuid from
+  `/s/sfsites/auraFW/javascript/<fwuid>/`.
+- `apex://` class regex must not backtrack one character
+  (`(?![A-Za-z0-9_/:"])`).
+- History values are `OldvalString`/`NewvalString`, not `OldValue`.
+- `getObjectInfo` returns `fields` as a dict, not a list.
+- Reference and compound fields cannot take `{ value }`; excluded fields are
+  dropped and the query retried.
+- Method classification tokenizes camelCase and lets a deny verb anywhere in
+  the name win; ambiguous names fail closed to `unknown`.
+- Error attribution reads structured `paths` first, then word-boundary text
+  match only (substring matching confuses `Note` with `ContentNote`).
+- Numeric CLI flags are range-checked; a budget-exhausted run exits `3` with a
+  completeness gap instead of pretending to be clean.
+- Services Data API discovery stores version, count and names only, never
+  records.
+- Object-type discovery stays target-derived and unfiltered
+  (`apiNamesToKeyPrefixes`, `supportedEntities`, `/sobjects`,
+  `EntityDefinition`, `--types FILE`); never filter back to `__c` only.
+- `--sid` becomes `Cookie: sid=`; `--token` becomes `aura.token`; no login
+  flow is ever performed.
+- File bodies fall back to the servlet when GraphQL has no `VersionData`.
+- Experience sites use `/prefix/s/` as the page root; never fetch `/prefix/`
+  (it 301-loops and burns budget).
+- `fwuid`, `loaded` app id and `app.js` URLs come from the page `Link` header
+  or HTML; `/s/sfsites/l/x/app.js` is a wrong guess (400).
+- Site-set cookies (`renderCtx`) are replayed with a minimal jar; `gql()` must
+  pass `fwuid=None` so it uses the harvested value.
+- Login redirects are classified `denied` before any Aura POST.
+- Aura probes use `ApexActionController/ACTION$execute` and read
+  `actions[0].state` plus `actions[0].error[]`, not the HTTP status; success
+  detection tolerates JSON whitespace.
+- When porting classifier logic: classify from the full error text with
+  whitespace flattened, and count per record, not per line (textarea
+  descriptions contain embedded newlines).
+
+### Live verification log
+
+```
+uv run python tests/test_units.py   -> 132 checks PASS
+uv run python tests/test_smoke.py   -> 52 checks PASS (exit 0)
+```
+
+
+### Operational cautions
+
+- HARs and captured bundles may contain session cookies and customer content;
+  `.gitignore` excludes `*.har`, `capture*.js`, `*-cmpdef.js`.
+- The tool never invokes write-classified Apex methods. The single write is
+  `--set-debug-mode`, explicit and scoped. During early enumeration on one prefix,
+  empty-param write methods created records: keep it that way.
+- Use `--proxy` when Burp is running; recent tests ran direct.
+
 ## Tests
 
 ```bash
-uv run python tests/test_smoke.py      # 40 checks, local mock, no external traffic
-uv run python tests/test_units.py      # 119 checks, no network
+uv run python tests/test_smoke.py      # 52 checks, local mock, no external traffic
+uv run python tests/test_units.py      # 132 checks, no network (incl. typed verdicts)
 ```
 
 ## Layout

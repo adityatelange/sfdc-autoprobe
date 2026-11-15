@@ -18,11 +18,13 @@ MAP = {
     "Cardamom_Document__History": "017", "Attachment": "00P",
     "Cardamom_Application__c": "a0k", "Cardamom_Customer__History": "017",
     "ContentVersion": "068", "Document": "015",
+    "CountableOnly__c": "a1B", "CtxOnly__c": "a1C",
 }
 COUNTS = {"Cardamom_Customer__c": 4, "Cardamom_Document__c": 100,
           "Cardamom_Document_History": 7, "Cardamom_Document__History": 7,
           "Cardamom_Application__c": 0, "Cardamom_Customer__History": 0,
-          "ContentVersion": 2, "Document": 1}
+          "ContentVersion": 2, "Document": 1,
+          "CountableOnly__c": 9, "CtxOnly__c": 5}
 
 
 class H(BaseHTTPRequestHandler):
@@ -316,25 +318,34 @@ class H(BaseHTTPRequestHandler):
             block = {}
             errors = []
             for o in names:
-                if o in COUNTS:
-                    block[o] = {"totalCount": COUNTS[o]}
-                elif o == "Attachment":
+                if o == "Attachment":
                     block[o] = None
-                    errors.append({"message": "OPERATION_TOO_LARGE: exceeded "
-                                   "100000 distinct ids while querying Attachment",
-                                   "paths": ["uiatpi", "query", "Attachment"]})
+                    errors.append({"message":
+                                   "Exception while fetching data (/uiapi/query"
+                                   "/Attachment) : OPERATION_TOO_LARGE: "
+                                   "exceeded 100000 distinct ids"})
+                elif o == "CtxOnly__c":
+                    block[o] = None
+                    errors.append({"message":
+                                   "Exception while fetching data (/uiapi/query"
+                                   "/CtxOnly__c) : ui.services.exceptions."
+                                   "SObjectException: We couldn't find the "
+                                   "record you're trying to access."})
+                elif o == "CountableOnly__c":
+                    block[o] = {"totalCount": 9, "edges": []}
+                elif o in COUNTS:
+                    node = {"totalCount": COUNTS[o]}
+                    if "edges" in q:
+                        node["edges"] = (
+                            [{"node": {"Id": f"{o[:2]}000000000001"}}]
+                            if COUNTS[o] else [])
+                    block[o] = node
                 else:
                     block[o] = None
                     errors.append({"message":
-                                   f"Validation error (FieldUndefined@[uiapi/query/{o}/edges])",
+                                   f"Validation error "
+                                   f"(FieldUndefined@[uiapi/query/{o}/edges])",
                                    "paths": []})
-            if any(o == "Attachment" for o in names):
-                block["Attachment"] = None
-                errors.append({"message":
-                               "Exception while fetching data (/uiapi/query/Attachment) : "
-                               "OPERATION_TOO_LARGE: exceeded 100000 distinct ids",
-                               "paths": ["uiapi", "query", "Attachment"]
-                               if False else []})
             rv = {"data": {"uiapi": {"query": block}}, "errors": errors}
             return self._send(200, json.dumps(
                 {"actions": [{"id": "1;a", "state": "SUCCESS",

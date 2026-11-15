@@ -42,8 +42,9 @@ def now() -> str:
 @dataclass
 class Verdict:
     object: str
-    verdict: str            # n | 0 | not_in_schema | no_access | error
-    count: int | None = None
+    verdict: str            # one of the VERDICT_* constants in objects.py
+    count: int | None = None    # totalCount, when the server reported it
+    edges: int | None = None    # rows returned by the same count read
     note: str = ""
 
 

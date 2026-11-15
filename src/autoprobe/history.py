@@ -8,7 +8,8 @@ def history_samples(f: Fetcher, prefix: str, out: PrefixInfo,
                     max_objects: int = 3, rows: int = 3) -> None:
     """Read a few history rows using the typed value fields (OldvalString)."""
     hist = [o for o, v in out.objects.items()
-            if o.endswith("__History") and (v.count or 0) > 0][:max_objects]
+            if o.endswith("__History") and v.verdict == "n"
+            and (v.count or 0) > 0][:max_objects]
     for obj in hist:
         q = ("query q { uiapi { query { %s(first:%d) { edges { node { Id "
              "ParentId { value } Field { value } DataType { value } "

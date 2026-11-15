@@ -65,7 +65,14 @@ def main() -> int:
             and matrix["Cardamom_Document__c"]["total_count"] == "100",
             "history rows": matrix["Cardamom_Document__History"]["verdict"] == "n",
             "zero rows": matrix["Cardamom_Application__c"]["verdict"] == "0",
-            "too large": matrix["Attachment"]["verdict"] == "no_access",
+            "cost guardrail":
+            matrix["Attachment"]["verdict"] == "cost_guardrail",
+            "count only": (
+                matrix["CountableOnly__c"]["verdict"]
+                == "countable_not_readable"
+                and matrix["CountableOnly__c"]["total_count"] == "9"),
+            "context required":
+            matrix["CtxOnly__c"]["verdict"] == "context_required",
             "supportedEntities merged": ("Order" in matrix
                                          and "Product2" in matrix),
             "REST types merged": "Account" in matrix and "Case" in matrix,
