@@ -433,6 +433,50 @@ def test_login_gate() -> int:
     return 2
 
 
+def test_salesforce_host_not_non_sf() -> int:
+    """A known Salesforce domain with a blank/markerless home page is recorded
+    as denied, never non_sf, so it is not silently dropped. A truly unrelated
+    host with the same page stays non_sf."""
+    from autoprobe.classify import is_salesforce_host
+
+    class Fake:
+        class T:
+            def save(self, *a, **k):
+                return None
+            def get(self, *a, **k):
+                return Resp(200, {}, "", "u")
+        t = T()
+
+        def url(self, path: str) -> str:
+            return "http://example.test" + path
+
+        def page(self, prefix: str):
+            # 200, no community/Aura/LWR/VF markers at all
+            return Resp(200, {}, "<html><body>hi</body></html>", "u")
+
+        def get(self, *a, **k):
+            return Resp(200, {}, "", "u")
+
+        def config(self, prefix: str):
+            raise AssertionError("config must not run without --probe-denied")
+
+    # Salesforce host → denied (not non_sf), and no Aura probe without opt-in
+    out = PrefixInfo(host="x.lightning.force.com", prefix="/")
+    classify(Fake(), "x.lightning.force.com", "/", out)  # type: ignore[arg-type]
+    assert out.tech == "denied", out.tech
+    assert "sf_host" in out.access, out.access
+
+    # Non-SF host with the identical page → non_sf
+    out2 = PrefixInfo(host="plain.example.com", prefix="/")
+    classify(Fake(), "plain.example.com", "/", out2)  # type: ignore[arg-type]
+    assert out2.tech == "non_sf", out2.tech
+
+    # detector sanity
+    assert is_salesforce_host("a.my.salesforce.com")
+    assert not is_salesforce_host("a.example.com")
+    return 4
+
+
 def test_debug_mode() -> int:
     """Read the guest debug-mode flag; never issue the enabling write."""
     class Fake:
@@ -731,6 +775,63 @@ def test_budgetless_transport() -> int:
     return 5
 
 
+def test_concurrent_budget_gate() -> int:
+    """Under many threads hammering the gate, the cap is never oversent: the
+    check-and-increment is atomic, so exactly `budget` gates succeed and the
+    rest raise BudgetExceeded."""
+    import tempfile
+    import threading
+    from autoprobe.http import BudgetExceeded, Transport
+    with tempfile.TemporaryDirectory() as td:
+        t = Transport(out=Path(td), budget=100, rate=0)
+        ok = [0]
+        ok_lock = threading.Lock()
+
+        def hammer() -> None:
+            for _ in range(50):
+                try:
+                    t._gate("http://127.0.0.1/x")
+                    with ok_lock:
+                        ok[0] += 1
+                except BudgetExceeded:
+                    pass
+
+        threads = [threading.Thread(target=hammer) for _ in range(8)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        # 8*50 = 400 attempts, cap 100: exactly 100 succeed, counter == cap.
+        assert ok[0] == 100, ok[0]
+        assert t.sent == 100, t.sent
+    return 2
+
+
+def test_fetcher_clone_isolation() -> int:
+    """clone() shares the Transport (one budget counter, one cookie jar) but
+    isolates per-prefix state so parallel prefixes don't clobber each other."""
+    import tempfile
+    from autoprobe.client import Fetcher
+    with tempfile.TemporaryDirectory() as td:
+        f = Fetcher(Path(td), budget=0, rate=0)
+        sib = f.clone()
+        # shared transport: same object, so one budget/log/cookie jar
+        assert sib.t is f.t
+        # isolated per-prefix state: distinct dicts, not shared references
+        assert sib._get_cache is not f._get_cache
+        assert sib._aura_endpoint is not f._aura_endpoint
+        assert sib.loaded is not f.loaded
+        # mutating one side's state does not leak to the other
+        f.fwuid = "AAA"
+        sib.fwuid = "BBB"
+        assert f.fwuid == "AAA" and sib.fwuid == "BBB"
+        f.bind("a.example"); sib.bind("b.example")
+        assert f.host == "a.example" and sib.host == "b.example"
+        # requests counter is the shared Transport's
+        assert f.requests == sib.requests
+    return 6
+
+
 def test_error_attribution() -> int:
     """Structured paths beat text, and text matches whole tokens only."""
     errs = [
@@ -829,8 +930,10 @@ def main() -> int:
                test_site_map_sources, test_auth_wiring,
                test_access_paths_extras, test_document_download_fallback,
                test_site_root_and_context, test_cookie_jar, test_login_gate,
+               test_salesforce_host_not_non_sf,
                test_debug_mode, test_set_debug_mode, test_debug_finding,
                test_probe_denied,
+               test_concurrent_budget_gate, test_fetcher_clone_isolation,
                test_aura_endpoint_resolution):
         n = fn()
         print(f"PASS {fn.__name__} ({n})")

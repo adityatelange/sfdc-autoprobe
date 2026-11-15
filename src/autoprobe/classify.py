@@ -12,6 +12,48 @@ LWR_BRIDGE = "/webruntime/api/apex/execute"
 LWR_DATA = "/webruntime/api/data/v64.0/"
 FALLBACK_AURA = "/aura"
 
+# Host suffixes that are unambiguously Salesforce-owned. A host ending in one
+# of these IS Salesforce regardless of what its home page renders, so it must
+# never be written off as non_sf (e.g. *.lightning.force.com shells, org
+# domains, or community sites that redirect to a login without the usual
+# community markers). Covers force.com and its lightning./my. subdomains,
+# salesforce.com, the *-sites and my.site.com community domains, Visualforce,
+# and Salesforce-hosted content domains.
+SF_HOST_SUFFIXES = (
+    ".force.com", ".salesforce.com", ".salesforce-sites.com",
+    ".site.com", ".siteforce.com", ".visualforce.com",
+    ".force-user-content.com", ".documentforce.com",
+    ".salesforce-experience.com", ".sfcrmproducts.com",
+)
+
+
+def is_salesforce_host(host: str) -> bool:
+    """True when the host is on a known Salesforce-owned domain."""
+    h = (host or "").split(":", 1)[0].strip().lower().rstrip(".")
+    return any(h == s.lstrip(".") or h.endswith(s) for s in SF_HOST_SUFFIXES)
+
+
+def _try_aura_promotion(f: Fetcher, prefix: str, out: PrefixInfo,
+                        key: str) -> None:
+    """One opt-in getConfigData probe against a denied/gated prefix: a 'closed'
+    site whose Aura endpoint still answers unauthenticated is promoted to a
+    full Aura pass. `key` names the access-map entry for the outcome."""
+    try:
+        resp = f.config(prefix)
+        val, raw = parse_aura(resp)
+        if isinstance(val, dict) and val.get("siteURLPrefix") is not None:
+            out.tech = "aura"
+            out.site_prefix = val.get("siteURLPrefix", "")
+            out.network = val.get("currentNetworkId", "")
+            out.org = val.get("defaultOrgDomain", "")
+            out.access[key] = "executes; promoted"
+        else:
+            out.access[key] = short(raw, 80) or "no answer"
+    except (BudgetExceeded, HostNotAllowed):
+        raise
+    except Exception as exc:  # noqa: BLE001
+        out.access[key] = type(exc).__name__
+
 
 def parse_aura(resp) -> tuple[dict, str]:
     """Return (returnValue, raw body)."""
@@ -52,27 +94,11 @@ def classify(f: Fetcher, host: str, prefix: str, out: PrefixInfo, *,
     if login_gate:
         out.tech = "denied"
         out.access["login_gate"] = "true"
-        # Opt-in single probe: a line a "closed site" from a browser login
-        # gate whose Aura endpoint still answers. Data findings have come
-        # from exactly the second shape, which a default run would drop.
+        # Opt-in single probe: a "closed site" from a browser login gate whose
+        # Aura endpoint still answers. Data findings have come from exactly that
+        # shape, which a default run would drop.
         if probe_denied:
-            try:
-                resp = f.config(prefix)
-                val, raw = parse_aura(resp)
-                if isinstance(val, dict) \
-                        and val.get("siteURLPrefix") is not None:
-                    out.tech = "aura"
-                    out.site_prefix = val.get("siteURLPrefix", "")
-                    out.network = val.get("currentNetworkId", "")
-                    out.org = val.get("defaultOrgDomain", "")
-                    out.access["login_gate_aura"] = "executes; promoted"
-                else:
-                    out.access["login_gate_aura"] = \
-                        short(raw, 80) or "no answer"
-            except (BudgetExceeded, HostNotAllowed):
-                raise
-            except Exception as exc:  # noqa: BLE001
-                out.access["login_gate_aura"] = type(exc).__name__
+            _try_aura_promotion(f, prefix, out, "login_gate_aura")
         return
     if out.title.lower() in ("page not found", "404 not found") \
             or "pageNotFound.html" in body:
@@ -141,5 +167,17 @@ def classify(f: Fetcher, host: str, prefix: str, out: PrefixInfo, *,
         out.tech = "denied"
     elif home.status == 404:
         out.tech = "dead"
+    elif is_salesforce_host(host):
+        # Known Salesforce domain that showed no community/Aura/LWR/VF surface
+        # (typically a Lightning/org domain or a gate that redirected us to a
+        # login without the usual markers). It is Salesforce, just not an open
+        # community - record it as denied, never non_sf, so it isn't silently
+        # dropped.
+        out.tech = "denied"
+        out.access["sf_host"] = "salesforce domain; no open community surface"
+        # Same opt-in probe as the login-gate path: the Aura backend may still
+        # answer on a gated SF host.
+        if probe_denied:
+            _try_aura_promotion(f, prefix, out, "sf_host_aura")
     else:
         out.tech = "non_sf"
