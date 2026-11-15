@@ -194,6 +194,14 @@ def findings(run: Run) -> list[dict]:
                             "detail": "Aura action dropped before execution; "
                                       "still unreachable after retries"})
 
+        lg = p.access.get("login_gate_aura") or ""
+        if isinstance(lg, str) and lg.startswith("executes"):
+            out.append({"rule": "LOGIN_GATED_AURA", "severity": "High",
+                        "where": p.key,
+                        "detail": "login-gated page but the Aura backend "
+                                  "executes; the prefix was promoted and a "
+                                  "full discovery pass may be possible"})
+
         write_methods = [m for m in p.methods
                           if m.classification == "write"
                           and (m.method or "").strip()]

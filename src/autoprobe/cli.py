@@ -393,6 +393,10 @@ def _run() -> int:
                    help="seed the registry from a captured bundle")
 
     g = ap.add_argument_group("active probing (opt-in)")
+    g.add_argument("--probe-denied", action="store_true",
+                   help="on a login-gated prefix, try one getConfigData: "
+                        "a live reply promotes the prefix to a full pass "
+                        "and raises LOGIN_GATED_AURA")
     g.add_argument("--probe-read", action="store_true",
                    help="invoke read-classified Apex methods (needs --allow-list)")
     g.add_argument("--allow-list", default="", metavar="FILE",
@@ -553,7 +557,8 @@ def _run() -> int:
             run.prefixes.append(p)
             phase(prefix, f"classify [{i}/{len(prefixes)}]")
             try:
-                classify(f, seed_host, prefix, p)
+                classify(f, seed_host, prefix, p,
+                         probe_denied=args.probe_denied)
             except BudgetExceeded:
                 raise
             except Exception as exc:  # noqa: BLE001

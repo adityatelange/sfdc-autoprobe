@@ -195,6 +195,7 @@ A saved `auraCmpDef` bundle works the same way with `--bundles capture.js`.
 | `--components FILE` | component names for `getComponent` |
 | `--types FILE` | extra object API names, one per line (`#` comments) |
 | `--state FILE` / `--learn HOST:/PREFIX:PATH` / `--no-state` | per-site capture registry |
+| `--probe-denied` | one `getConfigData` on a login-gated prefix; a live reply promotes it to a full pass |
 | `--probe-read --allow-list F` | invoke only allow-listed read methods with `{}` (Aura/LWR) |
 | `--set-debug-mode on/off` | **WRITE** one User field; requires `--scope`, off by default |
 | `--compare old/matrix.csv` | remediation diff |
@@ -253,7 +254,8 @@ with exit `2` before sending anything.
 The typed verdict model shipped with edge-aware counting and solo
 retries for transient cells. Adds the model layer, `--doc-titles`,
 the denial-marker classifier, bodies off in `--fast`, and the
-`TopicAssignment` adapter retry. This document keeps no
+`TopicAssignment` adapter retry. Adds the opt-in Aura-liveness probe
+for login-gated prefixes. This document keeps no
 live target data: what a run finds lives in the run
 directory (`run.json`, `matrix.csv`, `methods.csv`, `findings.json`), not
 in the repo.
@@ -272,6 +274,7 @@ Done (already shipped in this release): model layer
 | 2 | Scope guard | before the tool leaves this repo make `--authorized` + `--scope` mandatory |
 | 3 | `--bundle-map` | defs per prefix; `--bundles` is seed-only today |
 | 4 | Descriptor re-test on stubborn sites | a site may still refuse `auraCmpDef` for generated `_def` ids; retest it with the new pageLoader path |
+~~5~~ Aura liveness probe on `denied` prefixes - `--probe-denied` runs one `getConfigData` on a login-gated prefix; a live reply promotes the prefix to a full pass and raises the `LOGIN_GATED_AURA` finding.
 
 ### Invariants (do not reintroduce)
 
@@ -304,7 +307,9 @@ Done (already shipped in this release): model layer
   or HTML; `/s/sfsites/l/x/app.js` is a wrong guess (400).
 - Site-set cookies (`renderCtx`) are replayed with a minimal jar; `gql()` must
   pass `fwuid=None` so it uses the harvested value.
-- Login redirects are classified `denied` before any Aura POST.
+- Login redirects are classified `denied` before any Aura POST; the only
+  exception is the explicit `--probe-denied` single getConfigData probe,
+  which the default run never performs.
 - Aura probes use `ApexActionController/ACTION$execute` and read
   `actions[0].state` plus `actions[0].error[]`, not the HTTP status; success
   detection tolerates JSON whitespace.
@@ -317,7 +322,7 @@ Done (already shipped in this release): model layer
 Both suites pass offline against the local mock:
 
 ```
-uv run python tests/test_units.py   -> 137 checks PASS
+uv run python tests/test_units.py   -> 142 checks PASS
 uv run python tests/test_smoke.py   -> 54 checks PASS
 ```
 
@@ -335,8 +340,9 @@ uv run python tests/test_smoke.py   -> 54 checks PASS
 
 ```bash
 uv run python tests/test_smoke.py      # 54 checks, local mock, no external traffic
-uv run python tests/test_units.py      # 137 checks, no network (incl. typed verdicts
-                                       #  and the denial-marker classifier)
+uv run python tests/test_units.py      # 142 checks, no network (incl. typed verdicts,
+                                       #  the denial-marker classifier and the
+                                       #  login-gate promoted probe)
 ```
 
 ## Layout

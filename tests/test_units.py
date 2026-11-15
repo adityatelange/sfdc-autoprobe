@@ -553,6 +553,51 @@ def test_oracle_finding() -> int:
     return 1
 
 
+def test_probe_denied() -> int:
+    """Opt-in: one getConfigData on a login gate that actually answers."""
+    class Fake:
+        class T:
+            def save(self, *a, **k):
+                return None
+
+        t = T()
+
+        def url(self, path: str) -> str:
+            return "http://example.test" + path
+
+        def page(self, prefix: str):
+            return Resp(200, {}, "<html>CommunityLoginPage"
+                                 "<script>redirectOnLoad()</script></html>",
+                        "u")
+
+        def config(self, prefix: str):
+            import json as _json
+            body = _json.dumps({"actions": [{"id": "1;a", "state": "SUCCESS",
+                                             "returnValue": {
+                                                 "siteURLPrefix": "/Gate",
+                                                 "currentNetworkId":
+                                                     "0DB900000000001",
+                                                 "defaultOrgDomain": "x"}}]})
+            return Resp(200, {}, body, "u")
+
+    # default stays refused: no budget spent on a dead gate
+    out = PrefixInfo(host="h", prefix="/gate")
+    classify(Fake(), "h", "/gate", out)  # type: ignore[arg-type]
+    assert out.tech == "denied" and out.access.get("login_gate_aura") is None
+
+    # with the flag: one probe, promotion, and a High finding
+    out2 = PrefixInfo(host="h", prefix="/gate")
+    classify(Fake(), "h", "/gate", out2,  # type: ignore[arg-type]
+             probe_denied=True)
+    assert out2.tech == "aura", out2.tech
+    assert str(out2.access.get("login_gate_aura", "")).startswith("executes")
+    run = Run(seed="https://h/")
+    run.prefixes.append(out2)
+    out3 = findings(run)
+    assert any(f["rule"] == "LOGIN_GATED_AURA" for f in out3), out3
+    return 6
+
+
 def test_cli_bounds() -> int:
     """Numeric flags reject negative/zero/non-finite values at parse time."""
     cases = [
@@ -723,6 +768,7 @@ def main() -> int:
                test_access_paths_extras, test_document_download_fallback,
                test_site_root_and_context, test_cookie_jar, test_login_gate,
                test_debug_mode, test_set_debug_mode, test_debug_finding,
+               test_probe_denied,
                test_aura_endpoint_resolution):
         n = fn()
         print(f"PASS {fn.__name__} ({n})")

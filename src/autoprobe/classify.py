@@ -27,7 +27,8 @@ def parse_aura(resp) -> tuple[dict, str]:
     return {}, body
 
 
-def classify(f: Fetcher, host: str, prefix: str, out: PrefixInfo) -> None:
+def classify(f: Fetcher, host: str, prefix: str, out: PrefixInfo, *,
+             probe_denied: bool = False) -> None:
     base = f.url(prefix)
 
     home = f.page(prefix)
@@ -51,6 +52,27 @@ def classify(f: Fetcher, host: str, prefix: str, out: PrefixInfo) -> None:
     if login_gate:
         out.tech = "denied"
         out.access["login_gate"] = "true"
+        # Opt-in single probe: a line a "closed site" from a browser login
+        # gate whose Aura endpoint still answers. Data findings have come
+        # from exactly the second shape, which a default run would drop.
+        if probe_denied:
+            try:
+                resp = f.config(prefix)
+                val, raw = parse_aura(resp)
+                if isinstance(val, dict) \
+                        and val.get("siteURLPrefix") is not None:
+                    out.tech = "aura"
+                    out.site_prefix = val.get("siteURLPrefix", "")
+                    out.network = val.get("currentNetworkId", "")
+                    out.org = val.get("defaultOrgDomain", "")
+                    out.access["login_gate_aura"] = "executes; promoted"
+                else:
+                    out.access["login_gate_aura"] = \
+                        short(raw, 80) or "no answer"
+            except (BudgetExceeded, HostNotAllowed):
+                raise
+            except Exception as exc:  # noqa: BLE001
+                out.access["login_gate_aura"] = type(exc).__name__
         return
     if out.title.lower() in ("page not found", "404 not found") \
             or "pageNotFound.html" in body:
