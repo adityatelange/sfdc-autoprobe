@@ -148,6 +148,15 @@ def findings(run: Run) -> list[dict]:
             out.append({"rule": "MISSING_MAP", "severity": "High",
                         "where": p.key, "detail": "aura open, no object map"})
 
+        dt = p.files.get("doc_titles")
+        if isinstance(dt, list) and dt:
+            sev = "Medium" if len(dt) >= 20 else "Info"
+            sample = ", ".join(str(t.get("title"))[:40] for t in dt[:3])
+            out.append({"rule": "DOC_TITLES_READABLE", "severity": sev,
+                        "where": p.key, "object": "ContentDocument",
+                        "count": len(dt),
+                        "detail": f"guest enumerates {len(dt)} document "
+                                  f"titles, e.g. {sample}"})
         for o, v in p.objects.items():
             if v.verdict == "n" and (v.count or 0) > 0:
                 sev = "High"

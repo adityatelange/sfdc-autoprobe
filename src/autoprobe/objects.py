@@ -86,6 +86,96 @@ def classify_cell(obj: str, node, err_msgs: list) -> Verdict:
     return Verdict(obj, V_ERROR, note="no count in response")
 
 
+_DENIED_HINTS = (b"error", b"denied", b"forbidden")
+
+
+def _is_denial_marker(raw: bytes) -> bool:
+    """A `VersionData` body that is an access refusal, not a file.
+
+    Site behavior observed live: a denied body decodes to a short printable
+    ASCII marker rather than failing, e.g. `There was an error.` (28 base64
+    chars / 19 bytes). Anything short, printable and mentioning a refusal is
+    recorded as `denied_body`, never saved as a file.
+    """
+    if not raw or len(raw) > 128:
+        return False
+    text = raw.strip().lower()
+    if not text:
+        return False
+    if not all(32 <= b < 127 for b in text):
+        return False
+    return any(h in text for h in _DENIED_HINTS)
+
+
+def model_layer(f: Fetcher, prefix: str, out: PrefixInfo) -> None:
+    """Six cheap reads that expose site and workflow configuration.
+
+    `Network` (site record), `ProcessDefinition` (approval/flow catalogue),
+    `RecordType` developer names, `BusinessHours`, `AppMenuItem`, `Profile`
+    and the guest `User`. Metadata only: names and ids, no records.
+    """
+    reads = (
+        ("Network",
+         "Network(first:3) { edges { node { Id Name { value } "
+         "UrlPathPrefix { value } } } }"),
+        ("ProcessDefinition",
+         "ProcessDefinition(first:50) { edges { node { DeveloperName "
+         "{ value } Type { value } } } }"),
+        ("RecordType",
+         "RecordType(first:50) { edges { node { DeveloperName { value } "
+         "SobjectType { value } } } }"),
+        ("BusinessHours",
+         "BusinessHours(first:5) { edges { node { Name { value } } } }"),
+        ("AppMenuItem",
+         "AppMenuItem(first:10) { edges { node { Id Name { value } } } }"),
+        ("Profile",
+         "Profile(first:3) { edges { node { Id Name { value } } } }"),
+        ("User",
+         "User(first:1) { edges { node { Id Name { value } } } }"),
+    )
+    model: dict = {}
+    for obj, sel in reads:
+        q = "query q { uiapi { query { %s } } }" % sel
+        value = f.gql(prefix, q)
+        block = ((((value or {}).get("data") or {}).get("uiapi") or {})
+                 .get("query") or {}).get(obj) or {}
+        errs = (value or {}).get("errors") or []
+        msg = " ".join(str(e.get("message", ""))
+                       for e in _errors_for_object(errs, obj))
+        rows = [e.get("node") for e in (block.get("edges") or [])
+                if isinstance(e, dict) and e.get("node")]
+        if rows:
+            model[obj] = {"rows": rows}
+        elif msg:
+            model[obj] = {"verdict":
+                          "absent" if "FieldUndefined" in msg
+                          else short(msg, 80)}
+        else:
+            model[obj] = {"rows": []}
+    out.access["model"] = model
+
+
+def doc_titles(f: Fetcher, prefix: str, out: PrefixInfo, n: int = 0) -> None:
+    """Enumerate `ContentDocument` titles up to n (metadata only, one read)."""
+    if n <= 0:
+        return
+    n = min(n, 500)
+    q = ("query q { uiapi { query { ContentDocument(first:%d) { edges "
+         "{ node { Id Title { value } } } } } } }" % n)
+    value = f.gql(prefix, q)
+    node = ((((value or {}).get("data") or {}).get("uiapi") or {})
+            .get("query") or {}).get("ContentDocument") or {}
+    titles = [{"id": e.get("Id"),
+               "title": (e.get("Title") or {}).get("value")}
+              for e in [x.get("node") or {} for x in
+                        (node.get("edges") or [])]]
+    titles = [t for t in titles if t.get("title")]
+    if titles:
+        out.files["doc_titles"] = titles
+        f.t.save("doc-titles.txt",
+                 "\n".join(t["title"] for t in titles) + "\n")
+
+
 def _single_count(f: Fetcher, prefix: str, obj: str) -> Verdict:
     """Count one object alone; also the retry path for transient verdicts."""
     value = f.gql(prefix, _count_query(obj))
@@ -361,6 +451,25 @@ def counts(f: Fetcher, prefix: str, objects: list[str], out: PrefixInfo,
         if best is not None:
             out.objects[o] = best
 
+    # Adapter-hinted retries: the error text tells how to ask properly.
+    # TopicAssignment refuses LIMIT<=1000-or-EntityId-filtered security
+    # evaluation; a first:1000 read satisfies it.
+    for o, v in list(out.objects.items()):
+        if v.verdict != V_NO_ACCESS or o != "TopicAssignment":
+            continue
+        if "TopicAssignment" not in (v.note or "") \
+                and "MALFORMED_QUERY" not in (v.note or ""):
+            continue
+        try:
+            retry = _single_count(f, prefix, "TopicAssignment")
+        except (BudgetExceeded, HostNotAllowed):
+            raise
+        except Exception:  # noqa: BLE001
+            continue
+        if retry.verdict not in TRANSIENT_VERDICTS \
+                and retry.verdict != V_NO_ACCESS:
+            out.objects[o] = retry
+
 
 SKIP_FIELDS = ("VersionData", "Body", "ContentBody", "Geolocation",
                "Address", "BillingAddress", "ShippingAddress")
@@ -566,6 +675,13 @@ def _save_one_body(f: Fetcher, prefix: str, out: PrefixInfo,
         raw = _download_servlet(f, prefix, out, str(pick.get("Id")),
                                 max_store, "ContentVersion")
         source = "servlet"
+    if _is_denial_marker(raw):
+        # A refusal, not a file: record it, never save it.
+        out.files.setdefault("denied_bodies", []).append(
+            {"id": pick.get("Id"), "name": name,
+             "marker": raw.decode("latin-1", "replace").strip()[:60],
+             "bytes": len(raw), "source": source})
+        return
     kind = _magic(raw)
     name = ((pick.get("PathOnClient") or {}).get("value"))
     out.files.setdefault("bodies_saved", []).append(

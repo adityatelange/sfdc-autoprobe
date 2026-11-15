@@ -38,8 +38,8 @@ from .outputs import (build_graph, compare, completeness, findings,
                     load_baseline, write_diff, write_html_report,
                     write_outputs)
 from .history import history_samples
-from .objects import (access_paths, counts, fields, files, sample_records,
-                      set_debug_mode, site_map)
+from .objects import (access_paths, counts, doc_titles, fields, files,
+                      model_layer, sample_records, set_debug_mode, site_map)
 from .classify import classify
 
 # One centralized theme: semantic style names defined once, so the colours are
@@ -340,6 +340,12 @@ def _run() -> int:
                    help="no record data: no history rows, no file bodies")
     g.add_argument("--force-files", action="store_true",
                    help="query ContentVersion/VersionData even at count 0")
+    g.add_argument("--doc-titles", type=non_negative_int, default=0,
+                   metavar="N", help="enumerate up to N ContentDocument "
+                                     "titles (metadata only, one read)")
+    g.add_argument("--no-model", action="store_true",
+                   help="skip the model layer (Network/ProcessDefinition/"
+                        "RecordType/BusinessHours/AppMenuItem/Profile/User)")
     g.add_argument("--no-fields", action="store_true",
                    help="skip the field-describe layer")
     g.add_argument("--no-files", action="store_true",
@@ -576,7 +582,16 @@ def _run() -> int:
                         phase(prefix, "file layer")
                         files(f, prefix, p, force=args.force_files,
                               body=not args.counts_only,
-                              bodies=max(0, args.samples))
+                              bodies=(0 if args.fast
+                                      else max(0, args.samples)))
+                    # Metadata layers that run regardless of --no-files:
+                    # they read names, never records.
+                    if not args.no_model:
+                        phase(prefix, "model layer")
+                        model_layer(f, prefix, p)
+                    if args.doc_titles:
+                        phase(prefix, "doc titles")
+                        doc_titles(f, prefix, p, n=args.doc_titles)
                 except BudgetExceeded:
                     raise
                 except Exception as exc:  # noqa: BLE001

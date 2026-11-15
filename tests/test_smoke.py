@@ -52,7 +52,8 @@ def main() -> int:
         types_file.write_text("# extra types\nExtra_Type__c\n", encoding="utf-8")
         rc = run(f"http://127.0.0.1:{port}/Alpha", out, "--discover",
                  "--defs", str(defs), "--types", str(types_file),
-                 "--max-objects", "30", "--budget", "120",
+                 "--max-objects", "30", "--budget", "260",
+                 "--doc-titles", "5",
                  "--sid", "SID123", "--token", "TOK123")
         out = run_dir(out)
         print("exit", rc, "out", out.name)
@@ -81,6 +82,14 @@ def main() -> int:
                                            and "Contract" in matrix),
             "types file merged": "Extra_Type__c" in matrix,
         }
+        run_json = json.load((out / "run.json").open())
+        checks["doc titles"] = any(
+            len(px.get("files", {}).get("doc_titles") or []) > 0
+            for px in run_json["prefixes"])
+        checks["model layer"] = any(
+            (((px.get("access") or {}).get("model") or {})
+             .get("Network") or {}).get("rows")
+            for px in run_json["prefixes"])
 
         methods = list(csv.DictReader((out / "methods.csv").open()))
         names = {(m["class"], m["method"]) for m in methods}

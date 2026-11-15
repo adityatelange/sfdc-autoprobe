@@ -66,7 +66,12 @@ sfdc-autoprobe --seed https://host/ --authorized --discover --insecure
 8. Apex descriptors: LWR view bundles automatically; Aura via route table,
    pageLoader, captured defs (see below)
 9. class-existence oracle on every discovered class - **never executes a method**
-10. optional: read-only probes with `--probe-read` + `--allow-list` (Aura and
+10. model layer - six cheap reads (site record, `ProcessDefinition` catalogue,
+    `RecordType` developer names, `BusinessHours`, `AppMenuItem`,
+    `Profile`, guest `User`); `--no-model` skips it
+11. doc titles - `--doc-titles N` enumerates up to N `ContentDocument` titles
+    (metadata only, one read)
+12. optional: read-only probes with `--probe-read` + `--allow-list` (Aura and
     LWR)
 
 Object-type discovery is target-derived and always on: it merges advertised
@@ -94,6 +99,8 @@ silent `methods=0`. `--probe-read` on a VF/other prefix records `probe_skipped`.
 | record samples | `{object}(first:5)` with **all safe scalar fields** | ≤5 per object |
 | file body | `VersionData` or servlet fallback for the **smallest 5**, each ≤1 MB | ≤5 bodies |
 | `Attachment`/`Document` | metadata + servlet body fallback, ≤5 each | ≤5 bodies each |
+| model layer | `Network`, `ProcessDefinition`, `RecordType` developer names, `BusinessHours`, `AppMenuItem`, `Profile`, guest `User` | names, ids, totals |
+| doc titles | `ContentDocument(first:N)` | up to N id/title pairs |
 | history | ≤3 objects × 3 rows, `OldvalString`/`NewvalString` | ≤9 rows |
 | access paths | guest user id, list-view names/ids, Data API version/sobject names | ids, names |
 | Data API | version list, sobjects index | version, count, first 10 names |
@@ -116,21 +123,18 @@ requests the body.
 
 ## Known limitations (2026-11-08)
 
-Fixed and no longer open: count vs readability (now decided by the
-same read and shown as `countable_not_readable` when refused), the
-`OPERATION_TOO_LARGE` mislabel (now `cost_guardrail`), three failure shapes
-sharing one verdict (now typed), and transient verdicts without retest (now
-solo 3-attempt retests).
+Fixed: count vs readability (decided by the same read and shown as
+`countable_not_readable` when refused), the `OPERATION_TOO_LARGE` mislabel
+(now `cost_guardrail`), three failure shapes sharing one verdict (now
+typed), and transient verdicts without retest (solo 3-attempt retests).
 
-Still open:
+Fixed: the denial marker (now recorded `denied_body`, never saved
+as a file), adapter-specific restrictions like `TopicAssignment`
+(`first:1000` retry on the `MALFORMED_QUERY` error text), and `--fast`
+downloading bodies (now metadata only).
 
-- **The denial marker is stored as a file.** A refused `VersionData` decodes to
-  the 19-byte ASCII string `There was an error.` (28 base64 chars); today it is
-  written out with `kind=unknown`. It should be recorded `denied_body`.
-- **Adapter-specific restrictions are not retried.** `TopicAssignment` rejects
-  the plain count read with `MALFORMED_QUERY` until the query carries
-  `first:1000` or an `EntityId` filter; the error text is the only hint.
-- **`--fast` still saves bodies** (see the scan section above).
+Remaining known gaps are the open items in Development status; no
+undocumented accuracy gap is known at this release.
 
 ## Aura component definitions - automatic on tested sites
 
@@ -178,7 +182,9 @@ A saved `auraCmpDef` bundle works the same way with `--bundles capture.js`.
 | `--user-agent UA` | HTTP User-Agent (default `sfdc-autoprobe/1.0`) |
 | `--sid SID` | SID cookie for an authenticated read-only run |
 | `--token TOKEN` | Aura token for an authenticated Aura run |
-| `--fast` | no oracle, 3 describes, 20 objects (file bodies still saved unless `--counts-only`/`--no-files`) |
+| `--fast` | no oracle, 3 describes, 20 objects, no file-body downloads (metadata only) |
+| `--doc-titles N` | enumerate up to N `ContentDocument` titles (metadata) |
+| `--no-model` | skip the model layer reads |
 | `--no-fields`, `--no-files`, `--no-oracle` | skip layers |
 | `--force-files` | query `ContentVersion`/`VersionData` even at count 0 |
 | `--samples N` | records/bodies saved per accessible object (default 5) |
@@ -244,25 +250,28 @@ with exit `2` before sending anything.
 
 ## Development status (2026-11-08)
 
-The typed verdict model shipped together with edge-aware counting
-and solo retries for transient cells. This document keeps no
+The typed verdict model shipped with edge-aware counting and solo
+retries for transient cells. Adds the model layer, `--doc-titles`,
+the denial-marker classifier, bodies off in `--fast`, and the
+`TopicAssignment` adapter retry. This document keeps no
 live target data: what a run finds lives in the run
 directory (`run.json`, `matrix.csv`, `methods.csv`, `findings.json`), not
 in the repo.
 
 ### Open items
 
+Done (already shipped in this release): model layer
+(`Network`, `ProcessDefinition`, `RecordType` developer names,
+`BusinessHours`, `AppMenuItem`, `Profile`, guest `User`), `--doc-titles N`,
+`denied_body` detection, `--fast` no longer downloads file bodies, and the
+`TopicAssignment` adapter retry (`first:1000`).
+
 | # | Item | Note |
 | --- | --- | --- |
-| 1 | `--doc-titles N` | enumerate `Title` for `ContentDocument`/`ContentVersion` up to N per site; on documents-heavy portals the titles alone separate customer identity files from assets, which five-row samples cannot do |
-| 2 | Denial-marker classifier | record `denied_body` instead of saving a 19-byte `unknown` file when `VersionData` is refused |
-| 3 | Model-layer reads | one read per prefix for `Network`, `ProcessDefinition`, `RecordType` developer names, `BusinessHours`, `AppMenuItem`, `Profile`, guest `User`; six reads per prefix, and on any Experience Cloud org those names expose site and workflow configuration to guests |
-| 4 | Multi-context `VersionData` retry | on denial, retry the body with the community-app context harvested from the page; the guest context can deny where the community context returns the body |
-| 5 | `--fast` semantics | decide whether bodies belong in a cheap pass; today they are saved unless `--counts-only`/`--no-files` |
-| 6 | Scope guard | before the tool leaves this repo make `--authorized` + `--scope` mandatory |
-| 7 | `--bundle-map` | defs per prefix; `--bundles` is seed-only today |
-| 8 | Descriptor re-test on stubborn sites | a site may still refuse `auraCmpDef` for generated `_def` ids; retest it with the new pageLoader path |
-| 9 | `TopicAssignment` retry | `first:1000` (or an `EntityId` filter) satisfies the adapter restriction; the plain read trips `MALFORMED_QUERY` |
+| 1 | Multi-context `VersionData` retry | on denial, retry the body with the community-app context harvested from the page; the guest context can deny where the community context returns the body |
+| 2 | Scope guard | before the tool leaves this repo make `--authorized` + `--scope` mandatory |
+| 3 | `--bundle-map` | defs per prefix; `--bundles` is seed-only today |
+| 4 | Descriptor re-test on stubborn sites | a site may still refuse `auraCmpDef` for generated `_def` ids; retest it with the new pageLoader path |
 
 ### Invariants (do not reintroduce)
 
@@ -308,8 +317,8 @@ in the repo.
 Both suites pass offline against the local mock:
 
 ```
-uv run python tests/test_units.py   -> 132 checks PASS
-uv run python tests/test_smoke.py   -> 52 checks PASS
+uv run python tests/test_units.py   -> 137 checks PASS
+uv run python tests/test_smoke.py   -> 54 checks PASS
 ```
 
 ### Operational cautions
@@ -325,8 +334,9 @@ uv run python tests/test_smoke.py   -> 52 checks PASS
 ## Tests
 
 ```bash
-uv run python tests/test_smoke.py      # 52 checks, local mock, no external traffic
-uv run python tests/test_units.py      # 132 checks, no network (incl. typed verdicts)
+uv run python tests/test_smoke.py      # 54 checks, local mock, no external traffic
+uv run python tests/test_units.py      # 137 checks, no network (incl. typed verdicts
+                                       #  and the denial-marker classifier)
 ```
 
 ## Layout

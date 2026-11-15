@@ -27,10 +27,10 @@ from autoprobe.client import (Fetcher, MethodInfo, PrefixInfo, Run,  # noqa: E40
                               split_apex_class)
 from autoprobe.classify import classify  # noqa: E402
 from autoprobe.http import Resp, Transport  # noqa: E402
-from autoprobe.objects import (_errors_for_object, _save_one_body,  # noqa: E402
-                               apex_rest, classic_controllers, classify_cell,
-                               data_api, debug_mode, document_path,
-                               set_debug_mode, site_map)
+from autoprobe.objects import (_errors_for_object, _is_denial_marker,  # noqa: E402
+                               _save_one_body, apex_rest, classic_controllers,
+                               classify_cell, data_api, debug_mode,
+                               document_path, set_debug_mode, site_map)
 from autoprobe.outputs import findings  # noqa: E402
 
 
@@ -614,6 +614,16 @@ def test_verdict_typing() -> int:
     return 10
 
 
+def test_denial_marker() -> int:
+    """Short printable refusal text is a denial, never a tiny file."""
+    assert _is_denial_marker(b"There was an error.")
+    assert _is_denial_marker(b"Access Denied\n")
+    assert not _is_denial_marker(b"%PDF-1.4 tiny")
+    assert not _is_denial_marker(b"error" * 50)
+    assert not _is_denial_marker(b"")
+    return 5
+
+
 def test_error_attribution() -> int:
     """Structured paths beat text, and text matches whole tokens only."""
     errs = [
@@ -705,7 +715,7 @@ def main() -> int:
     for fn in (test_classify_method, test_oracle_state,
                test_unsupported_layers, test_oracle_finding,
                test_cli_bounds, test_verdict_typing,
-               test_error_attribution,
+               test_denial_marker, test_error_attribution,
                test_malformed_aura, test_proxy_wiring,
                test_probe_outcome, test_pageloader_attrs,
                test_apex_namespaces, test_probe_namespace, test_data_api,

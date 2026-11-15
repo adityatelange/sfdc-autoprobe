@@ -269,6 +269,55 @@ class H(BaseHTTPRequestHandler):
 
         if desc.endswith("executeGraphQL"):
             q = params.get("query") or (params.get("queryInput") or {}).get("query", "")
+            if "ContentDocument(first:" in q and "Title {" in q:
+                rv = {"data": {"uiapi": {"query": {"ContentDocument": {
+                    "edges": [
+                        {"node": {"Id": "069000000000001",
+                                  "Title": {"value": "statement.pdf"}}},
+                        {"node": {"Id": "069000000000002",
+                                  "Title": {"value": "id_card.png"}}},
+                        {"node": {"Id": "069000000000003",
+                                  "Title": {"value": "loan_brochure.pdf"}}}
+                    ]}}}},
+                    "errors": []}
+                return self._send(200, json.dumps(
+                    {"actions": [{"id": "1;a", "state": "SUCCESS",
+                                  "returnValue": rv}]}))
+            for mo, rows in (
+                ("Network",
+                 [{"Id": "0DB000000000001",
+                   "Name": {"value": "Mock Community"},
+                   "UrlPathPrefix": {"value": "alpha"}}]),
+                ("ProcessDefinition",
+                 [{"DeveloperName": {"value": "MockApprovals"},
+                   "Type": {"value": "Approval"}},
+                  {"DeveloperName": {"value": "MockFlowWork"},
+                   "Type": {"value": "State"}}]),
+                ("BusinessHours",
+                 [{"Name": {"value": "Mock Hours"}}]),
+                ("AppMenuItem",
+                 [{"Id": "09A000000000001", "Name": {"value": "Mock App"}}]),
+                ("Profile",
+                 [{"Id": "00e000000000001",
+                   "Name": {"value": "Mock Profile"}}]),
+                ("User", [{"Id": "005000000000001",
+                           "Name": {"value": "Mock Guest User"}}]),
+            ):
+                if f"{mo}(first:" in q and not (
+                        mo == "User" and "UserPreferences" in q):
+                    rv = {"data": {"uiapi": {"query": {mo: {"edges": [
+                        {"node": r} for r in rows]}}}}, "errors": []}
+                    return self._send(200, json.dumps(
+                        {"actions": [{"id": "1;a", "state": "SUCCESS",
+                                      "returnValue": rv}]}))
+            if "RecordType(first:" in q and "DeveloperName" in q:
+                rv = {"data": {"uiapi": {"query": {"RecordType": {"edges": [
+                    {"node": {"DeveloperName": {"value": "MockType"},
+                              "SobjectType": {"value": "Account"}}}]}}}},
+                    "errors": []}
+                return self._send(200, json.dumps(
+                    {"actions": [{"id": "1;a", "state": "SUCCESS",
+                                  "returnValue": rv}]}))
             if "ContentVersion(first:" in q and "VersionData" in q:
                 rv = {"data": {"uiapi": {"query": {"ContentVersion": {"edges": [
                     {"node": {"Id": "068000000000001",
