@@ -669,6 +669,34 @@ def test_denial_marker() -> int:
     return 5
 
 
+def test_budgetless_transport() -> int:
+    """budget 0 (or negative) disables the cap entirely; positives still gate."""
+    import tempfile
+    from autoprobe.http import BudgetExceeded, Transport
+    with tempfile.TemporaryDirectory() as td:
+        # budgetless: many gates, never raises, counter still increments
+        t = Transport(out=Path(td), budget=0, rate=0)
+        for _ in range(50):
+            t._gate("http://127.0.0.1/x")
+        assert t.sent == 50
+        # negative behaves the same as 0
+        t2 = Transport(out=Path(td), budget=-3, rate=0)
+        for _ in range(5):
+            t2._gate("http://127.0.0.1/x")
+        assert t2.sent == 5
+        # positive cap still raises, and stops the counter exactly at cap
+        t3 = Transport(out=Path(td), budget=2, rate=0)
+        t3._gate("http://127.0.0.1/x"); t3._gate("http://127.0.0.1/x")
+        assert t3.sent == 2
+        try:
+            t3._gate("http://127.0.0.1/x")
+            raise AssertionError("positive budget did not raise")
+        except BudgetExceeded:
+            pass
+        assert t3.sent == 2
+    return 5
+
+
 def test_error_attribution() -> int:
     """Structured paths beat text, and text matches whole tokens only."""
     errs = [
@@ -759,7 +787,7 @@ def main() -> int:
     total = 0
     for fn in (test_classify_method, test_oracle_state,
                test_unsupported_layers, test_oracle_finding,
-               test_cli_bounds, test_verdict_typing,
+               test_cli_bounds, test_verdict_typing, test_budgetless_transport,
                test_denial_marker, test_error_attribution,
                test_malformed_aura, test_proxy_wiring,
                test_probe_outcome, test_pageloader_attrs,

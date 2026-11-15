@@ -356,8 +356,9 @@ def _run() -> int:
                    help="file of extra object API names, one per line")
 
     g = ap.add_argument_group("budget & transport")
-    g.add_argument("--budget", type=positive_int, default=500, metavar="N",
-                   help="hard request budget (default 500)")
+    g.add_argument("--budget", type=non_negative_int, default=0, metavar="N",
+                   help="hard request budget; 0 (default) = no cap -"
+                        " run until the operator stops it")
     g.add_argument("--rate", type=non_negative_float, default=5.0, metavar="R",
                    help="requests/second; 0 disables throttling (default 5)")
     g.add_argument("--timeout", type=positive_int, default=20, metavar="S",
@@ -454,7 +455,8 @@ def _run() -> int:
         # directory prints once at the end, not here.
         console.print(
             f"[muted]sfdc-autoprobe[/]  [label]seed[/] [bold]{escape(args.seed)}[/]"
-            f"  [muted]{escape(_mode(args))} · budget {args.budget}"
+            f"  [muted]{escape(_mode(args))} · "
+            f"budget {'unlimited' if not args.budget else args.budget}"
             f" · {args.rate}/s · {args.timeout}s timeout[/]",
             soft_wrap=True)
 
@@ -544,8 +546,9 @@ def _run() -> int:
 
     def phase(prefix: str, name: str) -> None:
         if use_status:
+            cap2 = args.budget if args.budget else "unlimited"
             status.update(f"[cyan]{escape(prefix or '/')}[/] · {name} "
-                          f"[dim](req {f.requests}/{args.budget})[/]")
+                          f"[dim](req {f.requests}/{cap2})[/]")
 
     try:
         if use_status:

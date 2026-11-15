@@ -18,6 +18,10 @@ uv run sfdc-autoprobe \
 ```
 
 - `--seed` takes the host **root** (or any prefix) - discovery finds the rest.
+- There is **no request budget by default**: runs go until the operator stops
+  them (SIGINT keeps partial results). Pass `--budget N` only when you want a
+  hard cap; exhausting an explicitly set cap still exits `3` with a
+  completeness gap, while a budgetless run never truncates on its own.
 - `--discover` walks `robots.txt` → sitemap index → `sitemap-view-N.xml` →
   page hints → bootstrap routes.
 - `--fast` makes it cheaper (no oracle, 3 describes, 20 objects). It does **not**
@@ -178,7 +182,8 @@ A saved `auraCmpDef` bundle works the same way with `--bundles capture.js`.
 | `--scope FILE` | optional host allow-list; seed must be in it |
 | `--discover` / `--depth N` | sitemap recursion |
 | `--max-prefixes`, `--max-objects` | hard caps |
-| `--budget`, `--rate`, `--timeout` | request budget, req/s, socket timeout |
+| `--budget N` | hard request cap; `0` (default) = no cap, run until you stop it; a truncated run exits `3` with a completeness gap only when you set a cap |
+| `--rate`, `--timeout` | req/s, socket timeout |
 | `--user-agent UA` | HTTP User-Agent (default `sfdc-autoprobe/1.0`) |
 | `--sid SID` | SID cookie for an authenticated read-only run |
 | `--token TOKEN` | Aura token for an authenticated Aura run |
@@ -255,7 +260,9 @@ The typed verdict model shipped with edge-aware counting and solo
 retries for transient cells. Adds the model layer, `--doc-titles`,
 the denial-marker classifier, bodies off in `--fast`, and the
 `TopicAssignment` adapter retry. Adds the opt-in Aura-liveness probe
-for login-gated prefixes. This document keeps no
+for login-gated prefixes; the tool now drops the default request budget (0 = no
+cap; a truncation gap now only appears when an operator caps a run). This
+document keeps no
 live target data: what a run finds lives in the run
 directory (`run.json`, `matrix.csv`, `methods.csv`, `findings.json`), not
 in the repo.

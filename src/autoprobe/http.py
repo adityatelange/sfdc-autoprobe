@@ -36,7 +36,7 @@ class Resp:
 
 class Transport:
     def __init__(self, *, proxy: str | None = None, insecure: bool = False,
-                 timeout: int = 20, rate: float = 5.0, budget: int = 500,
+                 timeout: int = 20, rate: float = 5.0, budget: int = 0,
                  dry_run: bool = False, out: Path | None = None,
                  allow_hosts: set[str] | None = None,
                  user_agent: str = "sfdc-autoprobe/1.0",
@@ -85,7 +85,9 @@ class Transport:
 
     def _gate(self, url: str) -> None:
         self._check_host(url)
-        if self.sent >= self.budget:
+        # 0 or negative budget = no cap: the tool runs until the
+        # operator stops it (SIGINT keeps partial results).
+        if 0 < self.budget <= self.sent:
             raise BudgetExceeded(f"budget {self.budget} exhausted")
         self._throttle()
         self.sent += 1
