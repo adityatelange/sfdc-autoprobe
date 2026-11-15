@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import shlex
 import sys
 import time
 from collections import Counter
@@ -154,6 +155,36 @@ def _mode(args) -> str:
     if args.token and args.token != "null":
         return "authenticated (token)"
     return "guest"
+
+
+# Flags whose values are secrets: keep the flag (so the run is reproducible as
+# a template) but mask the value so command.txt is safe to share.
+_SECRET_FLAGS = {"--sid", "--token"}
+
+
+def _invocation(argv: list[str]) -> str:
+    """Rebuild a re-runnable command line from argv, redacting secret values
+    and shell-quoting each token so it can be copy-pasted as-is."""
+    toks = list(argv)
+    if toks:
+        toks[0] = "sfdc-autoprobe"      # normalize the program name
+    out = []
+    i = 0
+    while i < len(toks):
+        tok = toks[i]
+        flag = tok.split("=", 1)[0]
+        if flag in _SECRET_FLAGS:
+            if "=" in tok:              # --token=xyz
+                out.append(f"{flag}=***REDACTED***")
+            else:                       # --token xyz
+                out.append(flag)
+                if i + 1 < len(toks):
+                    out.append("***REDACTED***")
+                    i += 1
+        else:
+            out.append(shlex.quote(tok))
+        i += 1
+    return " ".join(out)
 
 
 def _prefix_line(p: PrefixInfo) -> str:
@@ -318,7 +349,7 @@ def _print_summary(run: Run, out: Path, gaps: list[str], elapsed: float,
     console.print()
     console.print(f"[muted]→[/] {escape(str(out))}[muted]/[/]", soft_wrap=True)
     console.print("  [muted]report.html  run.json  matrix.csv  methods.csv  "
-                  "findings.json  map.md  evidence.jsonl[/]")
+                  "findings.json  map.md  evidence.jsonl  command.txt[/]")
 
 
 
@@ -525,6 +556,13 @@ def _run() -> int:
                 timeout=args.timeout, rate=args.rate, budget=args.budget,
                 dry_run=args.dry_run, allow_hosts=allow_hosts,
                 user_agent=args.user_agent, sid=args.sid, token=args.token)
+    # Record the invocation first thing, so re-running or auditing a run is
+    # trivial. Written now (the Fetcher just created the dir) so it survives
+    # even if the scan crashes or is interrupted. Secrets are redacted.
+    started_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    (out / "command.txt").write_text(
+        f"# sfdc-autoprobe run · {started_at}\n"
+        f"{_invocation(sys.argv)}\n", encoding="utf-8")
     if not args.quiet:
         # One compact line, no box: name · target · mode/limits. The output
         # directory prints once at the end, not here.
@@ -754,6 +792,7 @@ def _run() -> int:
 
     (out / "summary.json").write_text(json.dumps({
         "seed": run.seed, "requests": run.requests,
+        "command": _invocation(sys.argv), "started": started_at,
         "prefixes": [{"key": p.key, "tech": p.tech, "objects": len(p.objects),
                       "methods": len(p.methods)} for p in run.prefixes],
         "findings": len(run.findings), "gaps": gaps, "diff": diff_summary,
