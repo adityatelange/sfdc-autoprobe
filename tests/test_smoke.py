@@ -63,7 +63,8 @@ def main() -> int:
             "prefix counted": len(matrix) >= 5,
             "custom rows": matrix["Cardamom_Document__c"]["verdict"] == "n"
             and matrix["Cardamom_Document__c"]["total_count"] == "100",
-            "history rows": matrix["Cardamom_Document__History"]["verdict"] == "n",
+            "history rows": matrix["Cardamom_Document__History"]["verdict"]
+            == "n",
             "zero rows": matrix["Cardamom_Application__c"]["verdict"] == "0",
             "cost guardrail":
             matrix["Attachment"]["verdict"] == "cost_guardrail",

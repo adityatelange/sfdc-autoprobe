@@ -13,6 +13,7 @@ from urllib.parse import parse_qs
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
 
+# Fictional names only: nothing in this mock carries real org identifiers.
 MAP = {
     "Cardamom_Customer__c": "a0I", "Cardamom_Document__c": "a0V",
     "Cardamom_Document__History": "017", "Attachment": "00P",
@@ -21,7 +22,7 @@ MAP = {
     "CountableOnly__c": "a1B", "CtxOnly__c": "a1C",
 }
 COUNTS = {"Cardamom_Customer__c": 4, "Cardamom_Document__c": 100,
-          "Cardamom_Document_History": 7, "Cardamom_Document__History": 7,
+          "Cardamom_Document__History": 7,
           "Cardamom_Application__c": 0, "Cardamom_Customer__History": 0,
           "ContentVersion": 2, "Document": 1,
           "CountableOnly__c": 9, "CtxOnly__c": 5}
@@ -185,7 +186,9 @@ class H(BaseHTTPRequestHandler):
                 "returnValue": {},
                 "components": [{"model": {"apiNameToObjectHomeUrls": {
                     "Account": "/Alpha/s/account/Account/Default",
-                    "Cardamom_Customer__c": "/Alpha/s/cardamom_customer__c/Cardamom_Customer__c/Default"
+                    "Cardamom_Customer__c":
+                        "/Alpha/s/cardamom_customer__c/Cardamom_Customer__c"
+                        "/Default"
                 }}}]}]}))
 
         if desc.endswith("getIsSelfRegistrationEnabled"):

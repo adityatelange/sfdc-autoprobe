@@ -102,6 +102,13 @@ MAGIC = {
     b"BM": "bmp", b"RIFF": "webp/wav",
 }
 
+# Object names that hint at customer data. Drives which counted objects get a
+# field describe and which are rated Critical in findings (custom objects with
+# rows whose names suggest PII), instead of hardcoding real org object names.
+PII_NAME_RE = re.compile(r"(?i)(applicant|contact|customer|account|address|bank|"
+                         "document|kyc|pan|aadhaar|email|mobile|phone|dob|"
+                         "salary|income|loan|payment|invoice|nominee|consent)")
+
 
 def _entity_names(value: dict) -> set[str]:
     """Object names advertised by a getConfigData/getCurrentApp response.
@@ -400,11 +407,8 @@ def describe(f: Fetcher, prefix: str, out: PrefixInfo, obj: str) -> list[str]:
 
 def fields(f: Fetcher, prefix: str, out: PrefixInfo,
            max_describe: int = 5) -> None:
-    pii = re.compile(r"(?i)(applicant|contact|customer|account|address|bank|"
-                     r"document|kyc|pan|aadhaar|email|mobile|phone|dob|salary|"
-                     r"income|loan|payment|invoice|nominee|consent)")
     targets = [o for o, v in out.objects.items()
-               if (v.count or 0) > 0 or pii.search(o)]
+               if (v.count or 0) > 0 or PII_NAME_RE.search(o)]
     for o in targets[:max_describe]:
         names = describe(f, prefix, out, o)
         if names:

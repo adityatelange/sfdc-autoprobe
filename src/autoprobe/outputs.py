@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .apex import ORACLE_KNOWN_STATES
 from .client import Run
+from .objects import PII_NAME_RE
 
 VERDICTS = {"n", "0", "not_in_schema", "no_access", "error",
             "cost_guardrail", "context_required", "transport_dropped",
@@ -157,7 +158,7 @@ def findings(run: Run) -> list[dict]:
                         sev = "Low"
                     else:
                         sev = "Critical"
-                elif o in ("Cardamom_Document__c", "Cardamom_Document__History"):
+                elif PII_NAME_RE.search(o):
                     sev = "Critical"
                 out.append({"rule": "GUEST_ROWS", "severity": sev,
                             "where": p.key, "object": o,

@@ -146,7 +146,7 @@ Bundle discovery reads the real `auraFW/javascript/<fwuid>` and
 loaded app id, and replays the `renderCtx` cookie. It no longer guesses
 `/s/sfsites/l/x/app.js` (which returns HTTP 400).
 
-A live check confirmed the full method list with no capture -
+Live check (2026-11-08): on a portal prefix the pageLoader path returned the full method list with no capture, where the older code path yielded only a handful. Class names live in `methods.csv`, not in this file.
 
 Some sites still refuse `auraCmpDef` for the generated `_def` id. For those, a
 browser capture remains the guaranteed fallback.
@@ -244,21 +244,24 @@ with exit `2` before sending anything.
 
 ## Development status (2026-11-08)
 
-Typed verdict model shipped together with edge-aware counting and
-solo retries for transient cells.
+The typed verdict model shipped together with edge-aware counting
+and solo retries for transient cells. This document keeps no
+live target data: what a run finds lives in the run
+directory (`run.json`, `matrix.csv`, `methods.csv`, `findings.json`), not
+in the repo.
 
 ### Open items
 
 | # | Item | Note |
 | --- | --- | --- |
-| 1 | `--doc-titles N` | enumerate `Title` for `ContentDocument`/`ContentVersion` up to N per site; the titles alone separate customer identity files from assets, which five-row samples cannot do |
-| 2 | Denial-marker classifier | record `denied_body` instead of a 19-byte `unknown` file |
-| 3 | Model-layer reads | one read per prefix for `Network`, `ProcessDefinition`, `RecordType` developer names, `BusinessHours`, `AppMenuItem`, `Profile`, guest `User`; six queries, and they surface org context the count matrix cannot show |
+| 1 | `--doc-titles N` | enumerate `Title` for `ContentDocument`/`ContentVersion` up to N per site; on documents-heavy portals the titles alone separate customer identity files from assets, which five-row samples cannot do |
+| 2 | Denial-marker classifier | record `denied_body` instead of saving a 19-byte `unknown` file when `VersionData` is refused |
+| 3 | Model-layer reads | one read per prefix for `Network`, `ProcessDefinition`, `RecordType` developer names, `BusinessHours`, `AppMenuItem`, `Profile`, guest `User`; six reads per prefix, and on any Experience Cloud org those names expose site and workflow configuration to guests |
 | 4 | Multi-context `VersionData` retry | on denial, retry the body with the community-app context harvested from the page; the guest context can deny where the community context returns the body |
 | 5 | `--fast` semantics | decide whether bodies belong in a cheap pass; today they are saved unless `--counts-only`/`--no-files` |
 | 6 | Scope guard | before the tool leaves this repo make `--authorized` + `--scope` mandatory |
 | 7 | `--bundle-map` | defs per prefix; `--bundles` is seed-only today |
-| 8 | Descriptor re-test on stubborn sites | descriptor enumeration with the new pageLoader path |
+| 8 | Descriptor re-test on stubborn sites | a site may still refuse `auraCmpDef` for generated `_def` ids; retest it with the new pageLoader path |
 | 9 | `TopicAssignment` retry | `first:1000` (or an `EntityId` filter) satisfies the adapter restriction; the plain read trips `MALFORMED_QUERY` |
 
 ### Invariants (do not reintroduce)
@@ -300,22 +303,24 @@ solo retries for transient cells.
   whitespace flattened, and count per record, not per line (textarea
   descriptions contain embedded newlines).
 
-### Live verification log
+### Verification
+
+Both suites pass offline against the local mock:
 
 ```
 uv run python tests/test_units.py   -> 132 checks PASS
-uv run python tests/test_smoke.py   -> 52 checks PASS (exit 0)
+uv run python tests/test_smoke.py   -> 52 checks PASS
 ```
-
 
 ### Operational cautions
 
 - HARs and captured bundles may contain session cookies and customer content;
   `.gitignore` excludes `*.har`, `capture*.js`, `*-cmpdef.js`.
 - The tool never invokes write-classified Apex methods. The single write is
-  `--set-debug-mode`, explicit and scoped. During early enumeration on one prefix,
-  empty-param write methods created records: keep it that way.
-- Use `--proxy` when Burp is running; recent tests ran direct.
+  `--set-debug-mode`, explicit and scoped. Empty-param writes against real
+  Apex endpoints have created records in the past; keep write invocation
+  behind `--allow-list`.
+- Use `--proxy` when Burp is running.
 
 ## Tests
 
