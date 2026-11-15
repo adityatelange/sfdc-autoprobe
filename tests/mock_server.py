@@ -136,6 +136,8 @@ class H(BaseHTTPRequestHandler):
         if "message" in form:
             getattr(self.server, "aura_tokens", []).append(
                 form.get("aura.token", ["null"])[0])
+            getattr(self.server, "page_uris", []).append(
+                form.get("aura.pageURI", [None])[0])
         getattr(self.server, "cookies", []).append(
             self.headers.get("Cookie", ""))
         msg = form.get("message", ["{}"])[0]
@@ -350,6 +352,7 @@ def make_server(port: int = 0) -> ThreadingHTTPServer:
     srv.writes = []  # type: ignore[attr-defined]
     srv.classic = []  # type: ignore[attr-defined]
     srv.aura_tokens = []  # type: ignore[attr-defined]
+    srv.page_uris = []  # type: ignore[attr-defined]
     srv.cookies = []  # type: ignore[attr-defined]
     srv.debug_mode_value = True  # type: ignore[attr-defined]
     return srv

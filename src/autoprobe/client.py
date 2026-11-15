@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urlparse
 
 from .http import HostNotAllowed, Transport, BudgetExceeded  # re-export
 
@@ -228,8 +228,21 @@ class Fetcher:
         return self.post_form(url, {
             "message": json.dumps(message),
             "aura.context": json.dumps(aura_context(fwuid, self.loaded)),
+            "aura.pageURI": self._page_uri(url),
             "aura.token": self.token,
         })
+
+    def _page_uri(self, aura_url: str) -> str:
+        """The site page the POST claims to come from, e.g. /Foo/s/.
+
+        Derived from the request path by dropping the Aura endpoint suffix;
+        some sites validate aura.pageURI, so a real value beats a placeholder.
+        """
+        path = urlparse(aura_url).path or "/"
+        for ep in AURA_PATHS:
+            if path.endswith(ep):
+                return site_root(path[: -len(ep)])
+        return site_root(path)
 
     @staticmethod
     def _aura_ok(resp) -> bool:

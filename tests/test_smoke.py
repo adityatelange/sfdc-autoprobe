@@ -241,6 +241,11 @@ def main() -> int:
         checks["data api finding"] = any(
             f["rule"] == "DATA_API_OPEN" for f in findings)
         checks["aura token sent"] = "TOK123" in srv.aura_tokens
+        # aura.pageURI is always sent, as a real site-root path
+        checks["aura pageURI sent"] = (
+            bool(srv.page_uris)
+            and all(u for u in srv.page_uris)
+            and any(u.endswith("/s/") for u in srv.page_uris))
         checks["sid cookie sent"] = any(
             "sid=SID123" in c for c in srv.cookies)
         checks["apexrest probed"] = any(
