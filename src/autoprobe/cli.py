@@ -68,12 +68,16 @@ SEV_COLOR = {"Critical": "bold red", "High": "red", "Medium": "yellow",
              "Low": "cyan", "Info": "dim"}
 SEV_ORDER = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3, "Info": 4}
 # Fixed-width uppercase badges: same cell width keeps findings left-aligned,
-# a filled background makes severity pop at a glance.
-SEV_BADGE = {"Critical": "[white on red] CRIT [/]",
-             "High": "[black on bright_red] HIGH [/]",
-             "Medium": "[black on yellow] MED  [/]",
-             "Low": "[black on cyan] LOW  [/]",
-             "Info": "[black on bright_black] INFO [/]"}
+# a filled background makes severity pop at a glance. Each pairing is chosen
+# for legibility on BOTH light and dark terminals: dark fills (red) carry
+# white text, bright fills (yellow/cyan) carry black text, and the Info badge
+# uses a mid grey with black text instead of the old black-on-bright_black
+# (near-invisible dark-on-dark on most themes). bold lifts the glyph weight.
+SEV_BADGE = {"Critical": "[bold white on red] CRIT [/]",
+             "High": "[bold white on red] HIGH [/]",
+             "Medium": "[bold black on yellow] MED  [/]",
+             "Low": "[bold black on cyan] LOW  [/]",
+             "Info": "[bold black on grey70] INFO [/]"}
 
 
 def _badge(severity: str) -> str:

@@ -312,13 +312,23 @@ def completeness(run: Run) -> list[str]:
 # -- HTML report ----------------------------------------------------------
 _REPORT_CSS = """
 :root{color-scheme:light dark;
-  --bg:#fff;--fg:#1a1a1a;--muted:#666;--card:#f7f7f8;--line:#e3e3e6;
-  --crit:#b00020;--high:#d13438;--med:#b8860b;--low:#0b6bcb;--info:#6b7280;
-  --good:#1a7f37;--accent:#0b6bcb}
+  --bg:#fff;--fg:#1a1a1a;--muted:#5c5c5c;--card:#f7f7f8;--line:#e3e3e6;
+  /* text colors: tuned for contrast as foreground on --bg (WCAG AA, >=4.5:1
+     on white) - mids are darkened from the badge hues so labels stay legible */
+  --crit:#b00020;--high:#c0392b;--med:#8a6d00;--low:#0b5cab;--info:#5c636e;
+  --good:#1a7f37;--accent:#0b5cab;
+  /* badge fills: saturated solids that carry white text (>=4.5:1 on #fff) */
+  --bc-crit:#b00020;--bc-high:#c0392b;--bc-med:#7a5f00;--bc-low:#0b5cab;
+  --bc-info:#565d68;--badge-fg:#fff}
 @media (prefers-color-scheme:dark){:root{
-  --bg:#15171a;--fg:#e6e6e6;--muted:#9aa0a6;--card:#1e2126;--line:#2b2f36;
-  --crit:#ff6b6b;--high:#ff8a80;--med:#e0b020;--low:#58a6ff;--info:#9aa0a6;
-  --good:#3fb950;--accent:#58a6ff}}
+  --bg:#15171a;--fg:#e6e6e6;--muted:#aab0b6;--card:#1e2126;--line:#2b2f36;
+  /* text colors: lightened so they read on the dark --bg (>=4.5:1 on #15171a) */
+  --crit:#ff8a80;--high:#ff9e92;--med:#e8c14a;--low:#6cb0ff;--info:#aab0b6;
+  --good:#54c767;--accent:#6cb0ff;
+  /* badge fills stay the same saturated hues but now carry DARK text, since
+     the fills are light against the dark page */
+  --bc-crit:#ff6b6b;--bc-high:#ff8a80;--bc-med:#e8c14a;--bc-low:#6cb0ff;
+  --bc-info:#8a9099;--badge-fg:#15171a}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);
   font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
@@ -327,10 +337,25 @@ h1{font-size:20px;margin:0 0 4px}
 h2{font-size:15px;margin:32px 0 10px;border-bottom:1px solid var(--line);
   padding-bottom:6px}
 .sub{color:var(--muted);font-size:13px;margin:0 0 20px}
+html{scroll-behavior:smooth}
+h2{scroll-margin-top:12px}
+/* index: compact chips linking to each section, with its row count */
+.toc{margin:0 0 8px}
+.toc ul{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:8px}
+.toc li{display:flex}
+.toc a{display:inline-flex;align-items:center;gap:6px;
+  text-decoration:none;color:var(--accent);background:var(--card);
+  border:1px solid var(--line);border-radius:6px;padding:4px 10px;
+  font-size:13px;font-weight:600}
+.toc a:hover{border-color:var(--accent)}
+.toc-n{color:var(--muted);font-weight:600;font-size:11px;
+  font-variant-numeric:tabular-nums}
 table{width:100%;border-collapse:collapse;font-size:13px;
   table-layout:auto}
 th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);
-  vertical-align:top}
+  border-right:1px solid var(--line);vertical-align:top}
+/* no rule on the outer right edge */
+th:last-child,td:last-child{border-right:none}
 th{color:var(--muted);font-weight:600;font-size:12px;
   text-transform:uppercase;letter-spacing:.03em}
 tbody tr:hover{background:var(--card)}
@@ -343,11 +368,17 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
 th.num{text-align:right}
 /* short code / status cells should not wrap; let free-text columns reflow */
 td.nowrap,th.nowrap{white-space:nowrap}
+/* Compact columns shrink to their content; the one free-text column per
+   table (marked .fill) absorbs the remaining width, so columns sit flush
+   instead of floating with ragged gaps. width:1% + nowrap is the standard
+   shrink-to-fit trick: the browser grows them only as far as content needs. */
+td.nowrap,th.nowrap,td.num,th.num{width:1%}
+td.fill,th.fill{width:auto;white-space:normal}
 .badge{display:inline-block;padding:1px 7px;border-radius:4px;font-size:11px;
-  font-weight:700;color:#fff;white-space:nowrap}
-.b-Critical{background:var(--crit)}.b-High{background:var(--high)}
-.b-Medium{background:var(--med)}.b-Low{background:var(--low)}
-.b-Info{background:var(--info)}
+  font-weight:700;color:var(--badge-fg);white-space:nowrap}
+.b-Critical{background:var(--bc-crit)}.b-High{background:var(--bc-high)}
+.b-Medium{background:var(--bc-med)}.b-Low{background:var(--bc-low)}
+.b-Info{background:var(--bc-info)}
 .v{font-weight:600}.v-n{color:var(--good)}.v-0{color:var(--muted)}
 .v-not_in_schema{color:var(--med)}.v-no_access{color:var(--high)}
 .v-error{color:var(--crit)}
@@ -375,15 +406,45 @@ def _report_html(run: Run, gaps: list[str]) -> str:
         f'{len(run.prefixes)} prefixes · {run.requests} requests · '
         f'{len(run.findings)} findings · generated {generated}</p>')
 
+    # work out which sections will render, so the index only links what exists
+    home_rows = []
+    for p in run.prefixes:
+        urls = (p.access or {}).get("object_home_urls")
+        if isinstance(urls, dict):
+            for api, url in urls.items():
+                if api in ("error", "status", "found"):
+                    continue
+                home_rows.append((p.key, api, url))
+    all_methods = [(p, m) for p in run.prefixes for m in p.methods]
+    n_objects = sum(len(p.objects) for p in run.prefixes)
+
+    # index: id, label, count (None = no count shown), present?
+    toc = [
+        ("findings", "findings", len(run.findings), True),
+        ("object-matrix", "object matrix", n_objects, True),
+        ("object-home-urls", "object home URLs", len(home_rows),
+         bool(home_rows)),
+        ("apex-methods", "apex methods", len(all_methods), bool(all_methods)),
+        ("gaps", "completeness gaps", len(gaps), bool(gaps)),
+    ]
+    parts.append('<nav class="toc" aria-label="sections"><ul>')
+    for anchor, label, count, present in toc:
+        if not present:
+            continue
+        parts.append(
+            f'<li><a href="#{anchor}">{_esc(label)}'
+            f'<span class="toc-n">{count}</span></a></li>')
+    parts.append("</ul></nav>")
+
     # findings (severity-sorted; the sub line above carries the count)
-    parts.append("<h2>findings</h2>")
+    parts.append('<h2 id="findings">findings</h2>')
     if run.findings:
         rows = sorted(run.findings, key=lambda f: SEV_ORDER.get(
             f.get("severity"), 9))
         parts.append('<table><thead><tr><th class="nowrap">severity</th>'
                      '<th class="nowrap">rule</th>'
-                     '<th class="nowrap">where</th><th>object</th>'
-                     "<th>detail</th></tr></thead><tbody>")
+                     '<th class="nowrap">where</th><th class="nowrap">object</th>'
+                     '<th class="fill">detail</th></tr></thead><tbody>')
         for f in rows:
             sev = f.get("severity", "Info")
             parts.append(
@@ -391,14 +452,14 @@ def _report_html(run: Run, gaps: list[str]) -> str:
                 f'<span class="badge b-{sev}">{sev}</span></td>'
                 f'<td class="nowrap"><code>{_esc(f.get("rule"))}</code></td>'
                 f'<td class="muted nowrap">{_esc(f.get("where"))}</td>'
-                f'<td>{_esc(f.get("object"))}</td>'
-                f'<td>{_esc(f.get("detail"))}</td></tr>')
+                f'<td class="nowrap">{_esc(f.get("object"))}</td>'
+                f'<td class="fill">{_esc(f.get("detail"))}</td></tr>')
         parts.append("</tbody></table>")
     else:
         parts.append('<p class="empty">no findings</p>')
 
     # per-prefix object matrix
-    parts.append("<h2>object matrix</h2>")
+    parts.append('<h2 id="object-matrix">object matrix</h2>')
     any_obj = False
     for p in run.prefixes:
         if not p.objects:
@@ -409,9 +470,9 @@ def _report_html(run: Run, gaps: list[str]) -> str:
             f'<span class="tech">{_esc(p.key)}</span> '
             f'<span class="muted">{_esc(p.tech)}'
             + (f' · {_esc(p.org)}' if p.org else "") + '</span></h3>')
-        parts.append("<table><thead><tr><th>object</th>"
+        parts.append('<table><thead><tr><th class="nowrap">object</th>'
                      '<th class="nowrap">verdict</th>'
-                     '<th class="num">count</th><th>note</th>'
+                     '<th class="num">count</th><th class="fill">note</th>'
                      "</tr></thead><tbody>")
         for o, v in sorted(p.objects.items(),
                            key=lambda kv: (SEV_ORDER.get("", 9),
@@ -421,40 +482,31 @@ def _report_html(run: Run, gaps: list[str]) -> str:
                 f'<tr><td class="nowrap"><code>{_esc(o)}</code></td>'
                 f'<td class="v nowrap v-{_esc(v.verdict)}">{_esc(label)}</td>'
                 f'<td class="num">{"" if v.count is None else v.count}</td>'
-                f'<td class="muted">{_esc(v.note)}</td></tr>')
+                f'<td class="muted fill">{_esc(v.note)}</td></tr>')
         parts.append("</tbody></table>")
     if not any_obj:
         parts.append('<p class="empty">no objects mapped</p>')
 
     # object home URLs (CMCAppController.getAppBootstrapData)
-    home_rows = []
-    for p in run.prefixes:
-        urls = (p.access or {}).get("object_home_urls")
-        if isinstance(urls, dict):
-            for api, url in urls.items():
-                if api in ("error", "status", "found"):
-                    continue
-                home_rows.append((p.key, api, url))
     if home_rows:
-        parts.append("<h2>object home URLs</h2>")
+        parts.append('<h2 id="object-home-urls">object home URLs</h2>')
         parts.append('<table><thead><tr><th class="nowrap">object</th>'
-                     '<th>home URL</th><th class="nowrap">where</th>'
+                     '<th class="fill">home URL</th><th class="nowrap">where</th>'
                      "</tr></thead><tbody>")
         for key, api, url in sorted(home_rows, key=lambda r: (r[1], r[0])):
             parts.append(
                 f'<tr><td class="nowrap"><code>{_esc(api)}</code></td>'
-                f'<td><code>{_esc(url)}</code></td>'
+                f'<td class="fill"><code>{_esc(url)}</code></td>'
                 f'<td class="muted nowrap">{_esc(key)}</td></tr>')
         parts.append("</tbody></table>")
 
     # methods
-    all_methods = [(p, m) for p in run.prefixes for m in p.methods]
     if all_methods:
-        parts.append("<h2>apex methods</h2>")
+        parts.append('<h2 id="apex-methods">apex methods</h2>')
         parts.append('<table><thead><tr><th class="nowrap">class</th>'
                      '<th class="nowrap">method</th>'
                      '<th class="nowrap">class.</th>'
-                     '<th class="nowrap">where</th><th>source</th>'
+                     '<th class="nowrap">where</th><th class="fill">source</th>'
                      "</tr></thead><tbody>")
         cls_color = {"read": "var(--good)", "write": "var(--high)",
                      "unknown": "var(--med)"}
@@ -466,11 +518,11 @@ def _report_html(run: Run, gaps: list[str]) -> str:
                 f'<td class="nowrap" style="color:{col};font-weight:600">'
                 f'{_esc(m.classification)}</td>'
                 f'<td class="muted nowrap">{_esc(p.key)}</td>'
-                f'<td class="muted">{_esc(m.source)}</td></tr>')
+                f'<td class="muted fill">{_esc(m.source)}</td></tr>')
         parts.append("</tbody></table>")
 
     if gaps:
-        parts.append("<h2>completeness gaps</h2><ul>")
+        parts.append('<h2 id="gaps">completeness gaps</h2><ul>')
         for g in gaps:
             parts.append(f"<li>{_esc(g)}</li>")
         parts.append("</ul>")
