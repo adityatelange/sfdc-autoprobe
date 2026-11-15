@@ -34,7 +34,36 @@ class Resp:
     raw: bytes = b""
 
 
+
+def scope_matches(host: str, scopes) -> bool:
+    """One scope entry matches a hostname.
+
+    Rules (documented in --help):
+      host.tld     the host itself plus every subdomain of it
+      *.host.tld   every subdomain; "*" is a wildcard with fnmatch semantics
+      =host.tld    exact host only, no subdomains
+    Case-insensitive; trailing dots ignored.
+    """
+    import fnmatch as _fm
+    h = (host or "").lower().rstrip(".")
+    for raw in scopes or ():
+        pat = (raw or "").strip().lower().rstrip(".")
+        if not pat:
+            continue
+        if pat.startswith("="):
+            if h == pat[1:].strip():
+                return True
+        elif "*." in pat:
+            if _fm.fnmatch(h, pat):
+                return True
+        else:
+            if h == pat or h.endswith("." + pat):
+                return True
+    return False
+
+
 class Transport:
+
     def __init__(self, *, proxy: str | None = None, insecure: bool = False,
                  timeout: int = 20, rate: float = 5.0, budget: int = 0,
                  dry_run: bool = False, out: Path | None = None,
@@ -72,7 +101,7 @@ class Transport:
     # -- guards -----------------------------------------------------------
     def _check_host(self, url: str) -> None:
         host = urlparse(url).hostname or ""
-        if self.allow_hosts and host not in self.allow_hosts:
+        if self.allow_hosts and not scope_matches(host, self.allow_hosts):
             raise HostNotAllowed(f"{host} not in --scope allow-list")
 
     def _throttle(self) -> None:

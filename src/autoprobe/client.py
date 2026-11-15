@@ -9,7 +9,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from .http import HostNotAllowed, Transport, BudgetExceeded  # re-export
+from .http import (HostNotAllowed, Transport, BudgetExceeded,
+                   scope_matches)  # re-export
 
 AURA_PATH = "/s/sfsites/aura"
 # Aura endpoint candidates, tried in order until one answers (matches the set

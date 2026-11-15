@@ -179,7 +179,7 @@ A saved `auraCmpDef` bundle works the same way with `--bundles capture.js`.
 | --- | --- |
 | `--seed URL` | start host/prefix (root is fine) |
 | `--authorized` | **required** acknowledgement that you may test the target |
-| `--scope FILE` | host allow-list; default is the seed host alone (all traffic already binds to the seed host; the file only widens to multi-host farms) |
+| `--scope "h1,h2"` | host entries the target may reach; free-text, comma-separated. `example.com` includes its subdomains, `*.example.com` also works, `=host.example.com` is exact-only. Default: seed host alone. |
 | `--discover` / `--depth N` | sitemap recursion |
 | `--max-prefixes`, `--max-objects` | hard caps |
 | `--budget N` | hard request cap; `0` (default) = no cap, run until you stop it; a truncated run exits `3` with a completeness gap only when you set a cap |
@@ -248,7 +248,7 @@ The only write is explicit and scoped:
 
 ```bash
 sfdc-autoprobe --seed https://host/prefix --authorized \
-  --scope hosts.txt --set-debug-mode on
+  --scope "127.0.0.1" --set-debug-mode on
 ```
 
 Use `--set-debug-mode off` to restore it. Without `--scope` the tool refuses

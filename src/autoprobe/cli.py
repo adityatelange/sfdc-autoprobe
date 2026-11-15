@@ -32,7 +32,9 @@ from rich.tree import Tree
 from .apex import class_oracle, enumerate_all, probe_reads
 from .aura import defs_from_file, harvest_defs, load_lines, parse_bundles
 from .state import DEFAULT_STATE, load as state_load, lookup, record, save as state_save
-from .client import BudgetExceeded, Fetcher, HostNotAllowed, PrefixInfo, Run
+from .client import (BudgetExceeded, Fetcher, HostNotAllowed, PrefixInfo, Run,
+                     scope_matches)
+from .http import Transport
 from .discovery import bootstrap_routes, from_page, from_sitemaps
 from .outputs import (build_graph, compare, completeness, findings,
                     load_baseline, write_diff, write_html_report,
@@ -277,6 +279,17 @@ def _print_summary(run: Run, out: Path, gaps: list[str], elapsed: float,
                   "findings.json  map.md  evidence.jsonl[/]")
 
 
+
+def parse_scope(text: str) -> set[str]:
+    """--scope entries: comma or newline separated; '#' lines dropped."""
+    out: set[str] = set()
+    for tok in (text or "").replace("\n", ",").split(","):
+        tok = tok.strip()
+        if not tok or tok.startswith("#"):
+            continue
+        out.add(tok.rstrip("."))
+    return out
+
 def load_scope(path: str) -> set[str]:
     hosts = set()
     for line in Path(path).read_text(encoding="utf-8").splitlines():
@@ -318,8 +331,12 @@ def _run() -> int:
                    help="start host/prefix to scan (root is fine)")
     g.add_argument("--authorized", action="store_true",
                    help="required: acknowledge you may test this target")
-    g.add_argument("--scope", default="", metavar="FILE",
-                   help="host allow-list; default is the seed host alone")
+    g.add_argument("--scope", action="append", default=[],
+                   metavar="'h1,h2'",
+                   help="comma-separated hosts the target may reach; "
+                        "supports 'example.com' (subdomains included), "
+                        "'*.example.com', '=exact.example.com'; default is "
+                        "the seed host alone")
 
     g = ap.add_argument_group("discovery")
     g.add_argument("--discover", action="store_true",
@@ -429,8 +446,9 @@ def _run() -> int:
     scope_host = parsed.hostname or ""
     # Default scope: the tool is bounded to exactly the seed host.
     # --scope only widens it to an explicit allow-list of hosts.
-    allow_hosts = load_scope(args.scope) if args.scope else {scope_host}
-    if scope_host not in allow_hosts:
+    raw = ",".join(args.scope or [])
+    allow_hosts = parse_scope(raw) if raw else {scope_host}
+    if not scope_matches(scope_host, allow_hosts):
         err_console.print(f"[red]refusing:[/] {escape(scope_host)} not in "
                           "--scope")
         return 2

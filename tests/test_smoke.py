@@ -22,7 +22,7 @@ from autoprobe import cli  # noqa: E402
 
 def run_dir(base: Path) -> Path:
     cands = sorted(base.parent.glob(base.name + "_*"))
-    return cands[-1]
+    return cands[-1] if cands else base
 
 
 def run(seed: str, out: Path, *extra: str, no_files: bool = True) -> int:
@@ -206,11 +206,10 @@ def main() -> int:
         # the only write: explicit, scoped, single User field
         srv.writes = []
         srv.debug_mode_value = False
-        scope = Path(td) / "scope.txt"
-        scope.write_text("127.0.0.1\n", encoding="utf-8")
+        scope = "127.0.0.1"
         out8 = Path(td) / "run-debug-write"
         rc8 = run(f"http://127.0.0.1:{port}/Alpha", out8,
-                  "--set-debug-mode", "on", "--scope", str(scope),
+                  "--set-debug-mode", "on", "--scope", scope,
                   "--no-oracle", "--budget", "120")
         out8 = run_dir(out8)
         writes = list(getattr(srv, "writes", []))

@@ -21,12 +21,12 @@ from autoprobe.aura import (acquire_via_pageloader,  # noqa: E402
                             parse as parse_defs)
 from autoprobe.classify import parse_aura  # noqa: E402
 from autoprobe.cli import (non_negative_float, non_negative_int,  # noqa: E402
-                           positive_int)
+                           parse_scope, positive_int)
 from autoprobe.client import (Fetcher, MethodInfo, PrefixInfo, Run,  # noqa: E402
                               Verdict, classify_method, site_root,
                               split_apex_class)
 from autoprobe.classify import classify  # noqa: E402
-from autoprobe.http import Resp, Transport  # noqa: E402
+from autoprobe.http import Resp, Transport, scope_matches  # noqa: E402
 from autoprobe.objects import (_errors_for_object, _is_denial_marker,  # noqa: E402
                                _save_one_body, apex_rest, classic_controllers,
                                classify_cell, data_api, debug_mode,
@@ -668,6 +668,25 @@ def test_denial_marker() -> int:
     assert not _is_denial_marker(b"")
     return 5
 
+def test_scope_text_and_wildcards() -> int:
+    """--scope text: comma entries, wildcards, exact-only form."""
+    scopes = parse_scope(
+        "example.com, #farm note\n"
+        "*.portals.example.net, =exact.example.org")
+    assert scopes == {"example.com", "*.portals.example.net",
+                      "=exact.example.org"}
+    # bare domain covers itself and every subdomain
+    assert scope_matches("example.com", scopes)
+    assert scope_matches("www.example.com", scopes)
+    assert not scope_matches("badexample.com", scopes)
+    # wildcard reaches only under portals.example.net
+    assert scope_matches("shop.portals.example.net", scopes)
+    assert not scope_matches("example.net", scopes)
+    # '=' entry is exact only
+    assert scope_matches("exact.example.org", scopes)
+    assert not scope_matches("sub.exact.example.org", scopes)
+    return 7
+
 
 def test_default_scope_seed_host() -> int:
     """Without --scope, traffic binds to exactly the seed host."""
@@ -801,9 +820,8 @@ def test_aura_endpoint_resolution() -> int:
 def main() -> int:
     total = 0
     for fn in (test_classify_method, test_oracle_state,
-               test_unsupported_layers, test_oracle_finding,
-               test_cli_bounds, test_verdict_typing, test_budgetless_transport,
-               test_default_scope_seed_host,
+               test_unsupported_layers, test_oracle_finding,               test_cli_bounds, test_verdict_typing, test_budgetless_transport,
+               test_default_scope_seed_host, test_scope_text_and_wildcards,
                test_denial_marker, test_error_attribution,
                test_malformed_aura, test_proxy_wiring,
                test_probe_outcome, test_pageloader_attrs,
