@@ -6,12 +6,29 @@ Stdlib plus `rich` for CLI output.
 
 ## Scan a domain - the command
 
+The baseline run - host root, discover the rest, and probe login-gated
+prefixes whose Aura backend may still answer:
+
+```bash
+sfdc-autoprobe --seed https://site.com --authorized --discover --probe-denied
+```
+
+`--probe-denied` is what catches the common Experience Cloud failure: the
+login **page** is gated (401/403/redirect) but the Aura data API behind it
+still executes unauthenticated. On a denied prefix it fires one `getConfigData`
+probe; if the backend answers, the prefix is promoted and fully enumerated,
+raising a High-severity `LOGIN_GATED_AURA` finding. It stays read-only. Add
+`--scope` if `--discover` may reach hosts beyond the seed that you are
+authorized to test, and `--budget N` for a hard request cap.
+
+The full-featured form, with explicit depth, caps, rate, and output dir:
+
 ```bash
 
 uv run sfdc-autoprobe \
   --seed https://service.example.com/ \
   --authorized \
-  --discover --depth 3 --max-prefixes 25 \
+  --discover --depth 3 --max-prefixes 25 --probe-denied \
   --max-objects 40 --budget 900 --rate 5 \
   --insecure \
   --out run-service
