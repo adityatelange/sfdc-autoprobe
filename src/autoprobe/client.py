@@ -12,6 +12,9 @@ from urllib.parse import unquote
 from .http import HostNotAllowed, Transport, BudgetExceeded  # re-export
 
 AURA_PATH = "/s/sfsites/aura"
+# Aura endpoint candidates, tried in order until one answers (matches the set
+# aura-inspector probes). The resolved one is cached per prefix.
+AURA_PATHS = ("/s/sfsites/aura", "/s/aura", "/aura", "/sfsites/aura")
 CONFIG_DESC = ("serviceComponent://ui.force.components.controllers.hostConfig."
                "HostConfigController/ACTION$getConfigData")
 COMMUNITY_APP = "siteforce:communityApp"
@@ -119,6 +122,9 @@ class Fetcher:
         self.app_js_urls: list[str] = []
         self._config: dict[str, Any] = {}
         self._get_cache: dict[str, Any] = {}
+        # Resolved Aura endpoint path per prefix (filled on first successful
+        # call), so the candidate chain runs once, not on every request.
+        self._aura_endpoint: dict[str, str] = {}
 
     def bind(self, host: str) -> None:
         self.host = host
@@ -225,23 +231,41 @@ class Fetcher:
             "aura.token": self.token,
         })
 
+    @staticmethod
+    def _aura_ok(resp) -> bool:
+        """A usable Aura response: 200 with a non-HTML (JSON) body."""
+        body = getattr(resp, "body", "") or ""
+        return getattr(resp, "status", 0) == 200 and bool(body) \
+            and not body.lstrip().startswith("<")
+
     def aura(self, prefix: str, descriptor: str, params: dict,
              *, fwuid: str | None = None) -> Any:
         message = {"actions": [{
             "id": "1;a", "descriptor": descriptor,
             "callingDescriptor": "UNKNOWN", "params": params}]}
-        url = self.url(f"{prefix}{AURA_PATH}")
-        resp = self._aura_post(url, message, fwuid or self.fwuid)
+        use_fwuid = fwuid or self.fwuid
+
+        cached = self._aura_endpoint.get(prefix)
+        if cached:
+            url = self.url(prefix + cached)
+            resp = self._aura_post(url, message, use_fwuid)
+        else:
+            # Try the candidate endpoints in order until one answers; remember
+            # the winner so the chain runs once per prefix, not per request.
+            resp = None
+            url = self.url(prefix + AURA_PATHS[0])
+            for path in AURA_PATHS:
+                attempt = self._aura_post(self.url(prefix + path), message,
+                                          use_fwuid)
+                if resp is None:
+                    resp = attempt          # keep the first as a fallback
+                if self._aura_ok(attempt):
+                    self._aura_endpoint[prefix] = path
+                    resp = attempt
+                    url = self.url(prefix + path)
+                    break
 
         body = getattr(resp, "body", "") or ""
-        # wrong endpoint -> try the short /aura route once
-        if getattr(resp, "status", 0) in (404, 405) or body.lstrip().startswith("<"):
-            alt = self._aura_post(self.url(prefix + "/aura"), message,
-                                  fwuid or self.fwuid)
-            if getattr(alt, "status", 0) == 200 and alt.body:
-                resp = alt
-                body = alt.body
-
         # stale/placeholder fwuid -> harvest and retry once
         if fwuid is None and "clientOutOfSync" in body:
             real = self.harvest_fwuid(prefix)

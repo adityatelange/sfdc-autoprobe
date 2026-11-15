@@ -626,6 +626,44 @@ def test_proxy_wiring() -> int:
     return 4
 
 
+def test_aura_endpoint_resolution() -> int:
+    """aura() walks the candidate endpoints, resolves a working one, caches it.
+
+    No 301 following: it just tries each path until one returns JSON.
+    """
+    import tempfile as _tmp
+    from autoprobe.client import AURA_PATHS
+
+    with _tmp.TemporaryDirectory() as td:
+        f = Fetcher(Path(td), scheme="http", budget=50, rate=0)
+        f.bind("h")
+        tried: list[str] = []
+
+        # Only "/aura" answers with JSON; the others 404 with HTML.
+        def fake_post(url, message, fwuid):
+            path = url.split("/p", 1)[1]
+            tried.append(path)
+            if path == "/aura":
+                return Resp(200, {}, '{"actions":[{"state":"SUCCESS"}]}', url)
+            return Resp(404, {}, "<html>not found</html>", url)
+
+        f._aura_post = fake_post  # type: ignore[assignment]
+        resp = f.aura("/p", "aura://X/ACTION$y", {})
+        assert resp.status == 200, resp
+        # it reached "/aura" and stopped there
+        assert "/aura" in tried, tried
+        assert f._aura_endpoint["/p"] == "/aura", f._aura_endpoint
+        # candidates before "/aura" were tried in declared order
+        idx = AURA_PATHS.index("/aura")
+        assert tried[:idx + 1] == list(AURA_PATHS[:idx + 1]), tried
+
+        # a second call reuses the cached endpoint, no re-walking
+        tried.clear()
+        f.aura("/p", "aura://X/ACTION$z", {})
+        assert tried == ["/aura"], tried
+    return 3
+
+
 def main() -> int:
     total = 0
     for fn in (test_classify_method, test_oracle_state,
@@ -637,7 +675,8 @@ def main() -> int:
                test_site_map_sources, test_auth_wiring,
                test_access_paths_extras, test_document_download_fallback,
                test_site_root_and_context, test_cookie_jar, test_login_gate,
-               test_debug_mode, test_set_debug_mode, test_debug_finding):
+               test_debug_mode, test_set_debug_mode, test_debug_finding,
+               test_aura_endpoint_resolution):
         n = fn()
         print(f"PASS {fn.__name__} ({n})")
         total += n
