@@ -437,6 +437,10 @@ def _run() -> int:
                    metavar="N", help="max objects per prefix (default 60)")
     g.add_argument("--samples", type=non_negative_int, default=5, metavar="N",
                    help="records/bodies saved per object (default 5)")
+    g.add_argument("--dump-all", action="store_true",
+                   help="sample records from EVERY readable object (no 10-object "
+                        "cap), file objects included - a deliberate bulk dump; "
+                        "off by default")
     g.add_argument("--fast", action="store_true",
                    help="preset: no oracle, 3 describes, 20 objects")
     g.add_argument("--counts-only", action="store_true",
@@ -720,7 +724,10 @@ def _run() -> int:
                 if not args.counts_only:
                     phase(prefix, "history + samples")
                     history_samples(fetch, prefix, p)
-                    sample_records(fetch, prefix, p, n=args.samples)
+                    sample_records(
+                        fetch, prefix, p, n=args.samples,
+                        max_objects=(None if args.dump_all else 10),
+                        include_files=args.dump_all)
                 if not args.no_fields:
                     phase(prefix, "field describe")
                     fields(fetch, prefix, p, max_describe=describe_cap)

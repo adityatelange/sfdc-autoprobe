@@ -140,9 +140,14 @@ silent `methods=0`. `--probe-read` on a VF/other prefix records `probe_skipped`.
 Record samples carry the object's full scalar field set (String, TextArea,
 Picklist, DateTime, Date, Boolean, Currency, Double, Int, Percent, Email, Phone,
 Url) - references, compounds and base64 fields are excluded, and any field the
-API rejects is dropped and the query retried. Defaults: **5 records per accessible object**
+API rejects is dropped and the query retried. Defaults: **5 records per accessible object**,
+**the first 10 readable objects** (file objects excluded - the file layer handles those),
 and **5 file bodies per site** (each ≤1 MB), plus 9 history rows maximum.
-`--samples N` changes the count.
+`--samples N` changes the per-object count. `--dump-all` is the deliberate
+opt-in exception to the no-bulk-dump default: it samples **every** readable
+object with no 10-object cap and includes the file objects. Even then only safe
+scalar fields are read (`VersionData`/body blobs stay out); it is off by default
+and the run records which objects were sampled via `samples_fallback`/`via`.
 
 For zero record data:
 
@@ -221,6 +226,7 @@ A saved `auraCmpDef` bundle works the same way with `--bundles capture.js`.
 | `--no-fields`, `--no-files`, `--no-oracle` | skip layers |
 | `--force-files` | query `ContentVersion`/`VersionData` even at count 0 |
 | `--samples N` | records/bodies saved per accessible object (default 5) |
+| `--dump-all` | sample records from **every** readable object (no 10-object cap), file objects included - a deliberate bulk dump, off by default |
 | `--counts-only` | no record data: no history rows, no file body |
 | `--defs FILE` | auraCmpDef ids (one per line) |
 | `--defs-from FILE` | harvest `_def` ids from a HAR / HTML / JS |
@@ -392,7 +398,7 @@ Done (already shipped in this release): model layer
 Both suites pass offline against the local mock:
 
 ```
-uv run python tests/test_units.py   -> 235 checks PASS
+uv run python tests/test_units.py   -> 238 checks PASS
 uv run python tests/test_smoke.py   -> 66 checks PASS
 ```
 
@@ -410,7 +416,7 @@ uv run python tests/test_smoke.py   -> 66 checks PASS
 
 ```bash
 uv run python tests/test_smoke.py      # 66 checks, local mock, no external traffic
-uv run python tests/test_units.py      # 235 checks, no network (incl. typed verdicts,
+uv run python tests/test_units.py      # 238 checks, no network (incl. typed verdicts,
                                        #  the denial-marker classifier and the
                                        #  login-gate promoted probe)
 ```
@@ -437,7 +443,7 @@ autoprobe/                       this package
 └── tests/
     ├── mock_server.py           local Experience Cloud mock
     ├── test_smoke.py            66 end-to-end checks, no external traffic
-    └── test_units.py            235 unit checks, no network
+    └── test_units.py            238 unit checks, no network
 ```
 
 Every run writes to `<--out>_<epoch>` (default `run-<host>_<epoch>`), e.g.

@@ -1027,7 +1027,30 @@ def test_sample_records_getitems_fallback() -> int:
     assert "samples-Acct__c.json" in f.saved, f.saved
     assert out.access["samples"]["Acct__c"]["via"] == "getItems"
     assert out.access.get("samples_fallback", "").startswith("getItems")
-    return 6
+
+    # --dump-all: max_objects=None samples every readable object AND includes
+    # the file objects normally excluded.
+    f2 = Fake()
+    out2 = PrefixInfo(host="h", prefix="/p")
+    for i in range(15):
+        out2.objects[f"Obj{i}__c"] = Verdict(f"Obj{i}__c", "n", count=2)
+    out2.objects["ContentVersion"] = Verdict("ContentVersion", "n", count=2)
+    sample_records(f2, "/p", out2, n=2, max_objects=None, include_files=True)
+    saved_objs = set(out2.access["samples"].keys())
+    assert len(saved_objs) == 16, saved_objs          # 15 data + 1 file, no cap
+    assert "ContentVersion" in saved_objs, "file object should be included"
+
+    # default (max_objects=10, exclude files) caps and drops file objects
+    f3 = Fake()
+    out3 = PrefixInfo(host="h", prefix="/p")
+    for i in range(15):
+        out3.objects[f"Obj{i}__c"] = Verdict(f"Obj{i}__c", "n", count=2)
+    out3.objects["ContentVersion"] = Verdict("ContentVersion", "n", count=2)
+    sample_records(f3, "/p", out3, n=2, max_objects=10)
+    saved3 = set(out3.access["samples"].keys())
+    assert len(saved3) == 10, saved3
+    assert "ContentVersion" not in saved3, "file object excluded by default"
+    return 9
 
 
 def test_run_roundtrip() -> int:

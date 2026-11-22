@@ -900,16 +900,27 @@ def _save_one_body(f: Fetcher, prefix: str, out: PrefixInfo,
 
 
 def sample_records(f: Fetcher, prefix: str, out: PrefixInfo,
-                   n: int = 5, max_objects: int = 10) -> None:
-    """Save up to `n` records per accessible object as evidence."""
+                   n: int = 5, max_objects: int | None = 10,
+                   include_files: bool = False) -> None:
+    """Save up to `n` records per accessible object as evidence.
+
+    `max_objects` caps how many readable objects are sampled; `None` means no
+    cap (the `--dump-all` path - every readable object). File objects are
+    excluded by default (the file layer handles their bodies); `include_files`
+    lifts that so a full dump also samples them as records. Even then only safe
+    scalar fields are read - `describe()`/SKIP_FIELDS keep VersionData and other
+    body blobs out, so this never pulls file contents here."""
     if n <= 0:
         return
     skip = ("__History", "__Share", "__ChangeEvent", "__Feed")
+    file_objs = () if include_files else ("ContentDocument", "ContentVersion",
+                                          "Attachment", "Document")
     targets = [o for o, v in out.objects.items()
                if v.verdict == "n" and (v.count or 0) > 0
                and not o.endswith(skip)
-               and o not in ("ContentDocument", "ContentVersion",
-                             "Attachment", "Document")][:max_objects]
+               and o not in file_objs]
+    if max_objects is not None:
+        targets = targets[:max_objects]
     # On GraphQL-disabled prefixes the GraphQL record reads below return nothing,
     # so sampling falls back to the classic getItems provider (the same
     # inversion the count matrix and field describe already make). Probe once.
