@@ -696,6 +696,54 @@ def _run() -> int:
     total_steps = [max(1, n_pfx * est)]
     phase_ran: dict[str, int] = {}
     progress_lock = threading.Lock()
+    # The phase text WITHOUT the request suffix; the heartbeat re-renders it
+    # with a fresh count twice a second, so the line moves even inside a long
+    # phase (a 2000-row dump, a 60-request count matrix).
+    cur_desc = ["starting"]
+
+    def req_suffix() -> str:
+        req = (f"req {f.requests}/{args.budget}" if args.budget
+               else f"req {f.requests}")
+        return f" [muted]({req})[/]"
+
+    def render() -> None:
+        """Re-render the description (fresh req count). Caller holds the lock."""
+        progress.update(task, description=cur_desc[0] + req_suffix())
+
+    def _set_desc(text: str) -> None:
+        with progress_lock:
+            cur_desc[0] = text
+            render()
+
+    def make_tick(prefix: str):
+        def tick(done: int, total: int, label: str) -> None:
+            if not use_status:
+                return
+            _set_desc(f"[accent]{escape(prefix or '/')}[/] · {label} "
+                      f"[muted]{done}/{total}[/]")
+        return tick
+
+    def make_page_tick(prefix: str):
+        def page(rows: int, total: int | None, obj: str) -> None:
+            if not use_status:
+                return
+            shown = total if total else "…"
+            _set_desc(f"[accent]{escape(prefix or '/')}[/] · samples {obj} "
+                      f"[muted]{rows}/{shown} rows[/]")
+        return page
+
+    if use_status:
+        heartbeat_stop = threading.Event()
+
+        def _heartbeat() -> None:
+            while not heartbeat_stop.wait(0.5):
+                with progress_lock:
+                    render()
+
+        heartbeat = threading.Thread(target=_heartbeat, daemon=True)
+    else:
+        heartbeat_stop = None
+        heartbeat = None
 
     def phase(prefix: str, name: str) -> None:
         # One shared progress line. With workers>1 the per-prefix phase text is
@@ -703,12 +751,9 @@ def _run() -> int:
         # plus the step count and the global request count. Each call is one
         # bar step; a prefix running more steps than estimated grows the
         # total on the fly so completed never exceeds it.
-        req = (f"req {f.requests}/{args.budget}" if args.budget
-               else f"req {f.requests}")
         with progress_lock:
-            progress.update(task, description=(
-                f"[accent]{escape(prefix or '/')}[/] · {name} "
-                f"[muted]({req})[/]"))
+            cur_desc[0] = (f"[accent]{escape(prefix or '/')}[/] · {name}")
+            render()
             ran = phase_ran.get(prefix, 0) + 1
             phase_ran[prefix] = ran
             if ran > est:
@@ -735,7 +780,8 @@ def _run() -> int:
                 phase(prefix, "object map")
                 objects = site_map(fetch, prefix, p, extra_names=types)
                 phase(prefix, f"counts ({len(objects)} objects)")
-                counts(fetch, prefix, objects, p, max_objects=args.max_objects)
+                counts(fetch, prefix, objects, p, max_objects=args.max_objects,
+                       tick=make_tick(prefix))
                 phase(prefix, "access paths")
                 access_paths(fetch, prefix, p,
                              include_records=not args.counts_only)
@@ -750,7 +796,9 @@ def _run() -> int:
                         n=(args.samples if args.samples is not None
                            else (None if args.dump_all else 5)),
                         max_objects=(None if args.dump_all else 10),
-                        include_files=args.dump_all)
+                        include_files=args.dump_all,
+                        tick=make_tick(prefix),
+                        page=make_page_tick(prefix))
                 if not args.no_fields:
                     phase(prefix, "field describe")
                     fields(fetch, prefix, p, max_describe=describe_cap)
@@ -820,6 +868,8 @@ def _run() -> int:
 
     try:
         progress.start()
+        if heartbeat is not None:
+            heartbeat.start()
         if args.workers <= 1:
             for i, prefix in enumerate(prefixes, 1):
                 scan_prefix(i, prefix, f, pinfos[i - 1])
@@ -856,6 +906,10 @@ def _run() -> int:
         err_console.print("\n[yellow]interrupted[/] - writing partial results "
                           "collected so far")
     finally:
+        if heartbeat_stop is not None:
+            heartbeat_stop.set()
+        if heartbeat is not None:
+            heartbeat.join(timeout=2)
         progress.stop()
 
     run.requests = f.requests

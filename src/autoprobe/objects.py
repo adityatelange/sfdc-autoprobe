@@ -477,18 +477,31 @@ def _errors_for_object(errs: list, obj: str) -> list:
 
 
 def counts(f: Fetcher, prefix: str, objects: list[str], out: PrefixInfo,
-           max_objects: int = 60, retries: int = 3) -> None:
+           max_objects: int = 60, retries: int = 3,
+           tick=None) -> None:
     """Verdict per object: typed, edges-aware, with solo retries.
 
     The batch read carries `edges` next to `totalCount`, so a count with no
     readable rows is visible as `countable_not_readable` instead of looking
     like exposure. Anything transient is retried alone up to `retries` times;
     a deterministic drop keeps `transport_dropped` rather than an error.
+
+    `tick(done, total, label)` is called as objects resolve, for progress UI.
     """
     priority = [o for o in ("ContentDocument", "ContentVersion", "Attachment")
                 if o in objects]
     rest = [o for o in objects if o not in priority]
     todo = (priority + rest)[:max_objects]
+
+    def _tick() -> None:
+        if not tick:
+            return
+        try:
+            resolved = sum(1 for o in todo if o in out.objects
+                           and out.objects[o].verdict not in TRANSIENT_VERDICTS)
+            tick(resolved, len(todo), "counts")
+        except Exception:  # noqa: BLE001
+            pass
 
     for chunk in [todo[i:i + BATCH] for i in range(0, len(todo), BATCH)]:
         q = ("query q { uiapi { query { "
@@ -506,6 +519,7 @@ def counts(f: Fetcher, prefix: str, objects: list[str], out: PrefixInfo,
             obj_errs = _errors_for_object(errs, o)
             msgs = [str(e.get("message", "")) for e in obj_errs]
             out.objects[o] = classify_cell(o, block.get(o), msgs)
+        _tick()
 
     # A prefix can be Aura yet have the uiapi GraphQL bridge disabled; there the
     # whole batch comes back transient (empty responses -> transport_dropped).
@@ -543,6 +557,7 @@ def counts(f: Fetcher, prefix: str, objects: list[str], out: PrefixInfo,
                 time.sleep(0.4 * (attempt + 1))
         if best is not None:
             out.objects[o] = best
+        _tick()
 
     # Adapter-hinted retries: the error text tells how to ask properly.
     # TopicAssignment refuses LIMIT<=1000-or-EntityId-filtered security
@@ -906,7 +921,8 @@ def _save_one_body(f: Fetcher, prefix: str, out: PrefixInfo,
 
 def sample_records(f: Fetcher, prefix: str, out: PrefixInfo,
                    n: int | None = 5, max_objects: int | None = 10,
-                   include_files: bool = False) -> None:
+                   include_files: bool = False, tick=None,
+                   page=None) -> None:
     """Save readable records per accessible object as evidence.
 
     `n` caps rows per object (`--samples`); `None` = every row, paged through
@@ -917,7 +933,10 @@ def sample_records(f: Fetcher, prefix: str, out: PrefixInfo,
     `include_files` lifts that so a full dump also samples them as records.
     Even then only safe scalar fields are read - `describe()`/SKIP_FIELDS keep
     VersionData and other body blobs out, so this never pulls file contents
-    here."""
+    here.
+
+    `tick(i, total, label)` fires per sampled object; `page(rows, total, obj)`
+    fires per fetched page inside a dump, for progress UI. Neither may raise."""
     if n is not None and n <= 0:
         return
     skip = ("__History", "__Share", "__ChangeEvent", "__Feed")
@@ -940,15 +959,21 @@ def sample_records(f: Fetcher, prefix: str, out: PrefixInfo,
         gql_dead = False
     saved = {}
     used_fallback = False
-    for obj in targets:
+    for idx, obj in enumerate(targets, 1):
         count = out.objects[obj].count or 0
         want = None if n is None else min(n, count or n)
+        if tick:
+            try:
+                tick(idx, len(targets), f"samples {obj}")
+            except Exception:  # noqa: BLE001
+                pass
         via = ""
         recs: list = []
         if not gql_dead:
             cols = list(describe(f, prefix, out, obj))
             for _ in range(10):
-                recs, bad = _records_all(f, prefix, obj, want, cols)
+                recs, bad = _records_all(f, prefix, obj, want, cols,
+                                         on_page=page)
                 if recs:
                     break
                 if not bad:
@@ -962,7 +987,7 @@ def sample_records(f: Fetcher, prefix: str, out: PrefixInfo,
         # GraphQL dead, or live but this object returned nothing: classic path.
         if not recs:
             recs = _records_via_getitems(f, prefix, obj, want,
-                                         total=count or None)
+                                         total=count or None, on_page=page)
             if recs:
                 via = "getItems"
                 used_fallback = True
@@ -981,7 +1006,7 @@ def sample_records(f: Fetcher, prefix: str, out: PrefixInfo,
 
 
 def _records_all(f: Fetcher, prefix: str, obj: str, want: int | None,
-                 cols: list[str]) -> tuple[list, set[str]]:
+                 cols: list[str], on_page=None) -> tuple[list, set[str]]:
     """All guest-readable rows (up to `want`, None = uncapped) via the uiapi
     GraphQL connection, paged with the `after` cursor. A prefix whose schema
     refuses `pageInfo` falls back to a single `first:200` page, same as the
@@ -1011,28 +1036,34 @@ def _records_all(f: Fetcher, prefix: str, obj: str, want: int | None,
         return page, node, errs
 
     take = _PAGE if want is None else max(1, min(_PAGE, want))
-    page, node, errs = query(take, "", True)
-    if not page and any("pageInfo" in str(e.get("message", "")) for e in errs):
+    page_rows, node, errs = query(take, "", True)
+    if not page_rows and any("pageInfo" in str(e.get("message", ""))
+                             for e in errs):
         # Schema predates pageInfo: single page, no cursor, capped at _PAGE.
-        page, node, errs = query(take, "", False)
-    recs: list = list(page)
+        page_rows, node, errs = query(take, "", False)
+    recs: list = list(page_rows)
     info = node.get("pageInfo") or {}
     nxt = info.get("endCursor")
-    while (nxt and info.get("hasNext") and page
+    while (nxt and info.get("hasNext") and page_rows
            and (want is None or len(recs) < want)):
         take = _PAGE if want is None else max(1, min(_PAGE, want - len(recs)))
-        page, node, _ = query(take, nxt, True)
-        if not page:
+        page_rows, node, _ = query(take, nxt, True)
+        if not page_rows:
             break
-        recs.extend(page)
+        recs.extend(page_rows)
+        if on_page:
+            try:
+                on_page(len(recs), want, obj)
+            except Exception:  # noqa: BLE001
+                pass
         info = node.get("pageInfo") or {}
         nxt = info.get("endCursor")
     return (recs[:want] if want is not None else recs), bad
 
 
 def _records_via_getitems(f: Fetcher, prefix: str, obj: str,
-                          take: int | None, total: int | None = None
-                          ) -> list[dict]:
+                          take: int | None, total: int | None = None,
+                          on_page=None) -> list[dict]:
     """Classic SelectableListDataProvider records - the fallback for
     GraphQL-disabled prefixes, mirroring the count matrix's getItems fallback.
     `take` caps rows; None pages through every row with `currentPage` (page
@@ -1082,6 +1113,11 @@ def _records_via_getitems(f: Fetcher, prefix: str, obj: str,
             break
         if total is not None and len(rows) >= total:
             break
+        if on_page:
+            try:
+                on_page(len(rows), total, obj)
+            except Exception:  # noqa: BLE001
+                pass
     if not rows:
         return []
     norm = [_normalize_getitems_row(r) for r in
