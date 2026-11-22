@@ -27,10 +27,11 @@ from autoprobe.client import (Fetcher, MethodInfo, PrefixInfo, Run,  # noqa: E40
                               split_apex_class)
 from autoprobe.classify import classify  # noqa: E402
 from autoprobe.http import Resp, Transport, scope_matches  # noqa: E402
-from autoprobe.objects import (_errors_for_object, _is_denial_marker,  # noqa: E402
-                               _save_one_body, apex_rest, classic_controllers,
-                               classify_cell, data_api, debug_mode,
-                               document_path, set_debug_mode, site_map)
+from autoprobe.objects import (_count_via_getitems, _errors_for_object,  # noqa: E402
+                               _is_denial_marker, _save_one_body, apex_rest,
+                               classic_controllers, classify_cell, counts,
+                               data_api, debug_mode, document_path,
+                               set_debug_mode, site_map)
 from autoprobe.outputs import findings  # noqa: E402
 
 
@@ -747,6 +748,101 @@ def test_verdict_typing() -> int:
     return 10
 
 
+def _aura_act(state: str, return_value=None, message: str = "") -> str:
+    """Build a one-action Aura response body like the mock/server returns."""
+    act: dict = {"id": "1;a", "state": state}
+    if state == "SUCCESS":
+        act["returnValue"] = return_value if return_value is not None else {}
+    if message:
+        act["message"] = message
+    return json.dumps({"actions": [act]})
+
+
+def test_count_via_getitems() -> int:
+    """The classic getItems fallback maps onto the same typed verdict model."""
+    class Fake:
+        def __init__(self, body: str, boom: bool = False) -> None:
+            self.body, self.boom = body, boom
+            self.seen: dict = {}
+
+        def aura(self, prefix: str, descriptor: str, params: dict, **kw):
+            self.seen = {"descriptor": descriptor, "params": params}
+            if self.boom:
+                raise RuntimeError("drop")
+            return Resp(200, {}, self.body, "u")
+
+    # totalCount with a readable page row -> n, count carried, provenance noted.
+    f = Fake(_aura_act("SUCCESS", {"totalCount": 4,
+                                   "records": [{"Id": "001"}]}))
+    v = _count_via_getitems(f, "/p", "Obj__c")  # type: ignore[arg-type]
+    assert v.verdict == "n" and v.count == 4 and v.edges == 1, v
+    assert "via getItems" in v.note, v.note
+    # It really asked for the count via the Selectable list provider.
+    assert f.seen["params"].get("getCount") is True, f.seen
+    assert "SelectableListDataProvider" in f.seen["descriptor"], f.seen
+
+    # Count present but no rows returned -> countable_not_readable.
+    f = Fake(_aura_act("SUCCESS", {"totalCount": 9, "records": []}))
+    v = _count_via_getitems(f, "/p", "Obj__c")  # type: ignore[arg-type]
+    assert v.verdict == "countable_not_readable" and v.count == 9, v
+
+    # Zero count -> 0.
+    f = Fake(_aura_act("SUCCESS", {"totalCount": 0, "records": []}))
+    v = _count_via_getitems(f, "/p", "Obj__c")  # type: ignore[arg-type]
+    assert v.verdict == "0", v
+
+    # Action ERROR carrying a FieldUndefined message routes through classify_cell.
+    f = Fake(_aura_act("ERROR", message="Validation error (FieldUndefined@"
+                                        "[uiapi/query/Obj__c])"))
+    v = _count_via_getitems(f, "/p", "Obj__c")  # type: ignore[arg-type]
+    assert v.verdict == "not_in_schema" and "via getItems" in v.note, v
+
+    # Transport failure stays transient (so the retry loop can re-try it).
+    f = Fake("", boom=True)
+    v = _count_via_getitems(f, "/p", "Obj__c")  # type: ignore[arg-type]
+    assert v.verdict == "transport_dropped", v
+    return 6
+
+
+def test_counts_getitems_fallback() -> int:
+    """GraphQL-disabled prefix: the matrix falls back to getItems, not drops."""
+    class Fake:
+        """GraphQL always returns an empty envelope (disabled); getItems works."""
+        def gql(self, prefix: str, query: str, **kw):
+            return {}  # no data.uiapi -> gql_live() is False, cells drop
+
+        def gql_live(self, prefix: str) -> bool:
+            return False
+
+        def aura(self, prefix: str, descriptor: str, params: dict, **kw):
+            obj = params.get("entityNameOrId") or params.get("scope") or ""
+            table = {"Acct__c": 4, "Empty__c": 0}
+            if obj in table:
+                n = table[obj]
+                rv = {"totalCount": n,
+                      "records": [{"Id": "001"}] if n else []}
+                return Resp(200, {}, _aura_act("SUCCESS", rv), "u")
+            return Resp(200, {}, _aura_act(
+                "ERROR", message="Validation error (FieldUndefined@"
+                                 f"[uiapi/query/{obj}])"), "u")
+
+    out = PrefixInfo(host="h", prefix="/NoGql")
+    counts(Fake(), "/NoGql", ["Acct__c", "Empty__c", "Ghost__c"],  # type: ignore[arg-type]
+           out, retries=1)
+    assert out.objects["Acct__c"].verdict == "n", out.objects["Acct__c"]
+    assert out.objects["Acct__c"].count == 4, out.objects["Acct__c"]
+    assert out.objects["Empty__c"].verdict == "0", out.objects["Empty__c"]
+    assert out.objects["Ghost__c"].verdict == "not_in_schema", \
+        out.objects["Ghost__c"]
+    # None of them was left as a dropped transport, and provenance is recorded.
+    assert all(v.verdict != "transport_dropped"
+               for v in out.objects.values()), out.objects
+    assert "getItems" in out.access.get("count_fallback", ""), out.access
+    assert all("via getItems" in (out.objects[o].note or "")
+               for o in ("Acct__c", "Empty__c", "Ghost__c")), out.objects
+    return 7
+
+
 def test_denial_marker() -> int:
     """Short printable refusal text is a denial, never a tiny file."""
     assert _is_denial_marker(b"There was an error.")
@@ -1049,7 +1145,9 @@ def test_aura_batch_fallback() -> int:
 def main() -> int:
     total = 0
     for fn in (test_classify_method, test_oracle_state,
-               test_unsupported_layers, test_oracle_finding,               test_cli_bounds, test_verdict_typing, test_budgetless_transport,
+               test_unsupported_layers, test_oracle_finding,               test_cli_bounds, test_verdict_typing,
+               test_count_via_getitems, test_counts_getitems_fallback,
+               test_budgetless_transport,
                test_default_scope_seed_host, test_scope_text_and_wildcards,
                test_denial_marker, test_error_attribution,
                test_malformed_aura, test_proxy_wiring,

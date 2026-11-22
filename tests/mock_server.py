@@ -232,9 +232,29 @@ class H(BaseHTTPRequestHandler):
                     "ScopedResultsDataProviderController/ACTION$getLookupItems")):
             getattr(self.server, "classic", []).append(
                 {"descriptor": desc, "params": params})
+            obj = params.get("entityNameOrId") or params.get("scope") or ""
+            # Honour getCount:true like the real provider, and reuse the same
+            # per-object COUNTS the GraphQL path uses, so the getItems fallback
+            # is exercised against known values. A positive count returns one
+            # page row (pageSize:1); CountableOnly__c reports a count but no
+            # readable rows (the countable_not_readable shape).
+            rv: dict = {}
+            if params.get("getCount"):
+                if obj == "CountableOnly__c":
+                    rv = {"totalCount": COUNTS[obj], "records": []}
+                elif obj in COUNTS:
+                    n = COUNTS[obj]
+                    rv = {"totalCount": n,
+                          "records": ([{"Id": "001000000000001"}] if n else [])}
+                else:
+                    return self._send(200, json.dumps({"actions": [{
+                        "id": "1;a", "state": "ERROR",
+                        "message": "Validation error (FieldUndefined@"
+                                   f"[uiapi/query/{obj}])"}]}))
+            else:
+                rv = {"records": [{"Id": "001000000000001"}]}
             return self._send(200, json.dumps({"actions": [{
-                "id": "1;a", "state": "SUCCESS",
-                "returnValue": {"records": [{"Id": "001000000000001"}]}}]}))
+                "id": "1;a", "state": "SUCCESS", "returnValue": rv}]}))
 
         if desc.endswith(
                 "PubliclyCacheableComponentLoaderController/ACTION$getPageComponent"):
@@ -268,6 +288,13 @@ class H(BaseHTTPRequestHandler):
                                               "method": params.get("method")}}]}))
 
         if desc.endswith("executeGraphQL"):
+            # GraphQL-disabled site: the uiapi bridge refuses at the action
+            # level, so no data.uiapi envelope ever comes back. Forces the
+            # count matrix onto the classic getItems fallback.
+            if path.startswith("/NoGql"):
+                return self._send(200, json.dumps({"actions": [{
+                    "id": "1;a", "state": "ERROR",
+                    "message": "No service named executeGraphQL"}]}))
             q = params.get("query") or (params.get("queryInput") or {}).get("query", "")
             if "ContentDocument(first:" in q and "Title {" in q:
                 rv = {"data": {"uiapi": {"query": {"ContentDocument": {

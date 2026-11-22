@@ -136,6 +136,9 @@ class Fetcher:
         self.app_js_urls: list[str] = []
         self._config: dict[str, Any] = {}
         self._get_cache: dict[str, Any] = {}
+        # Whether executeGraphQL is live on a prefix (None = not yet probed).
+        # Drives the getItems count fallback on GraphQL-disabled sites.
+        self._gql_live: dict[str, bool] = {}
         # Resolved Aura endpoint path per prefix (filled on first successful
         # call), so the candidate chain runs once, not on every request.
         self._aura_endpoint: dict[str, str] = {}
@@ -410,6 +413,31 @@ class Fetcher:
         acts = payload.get("actions") or [{}]
         val = acts[0].get("returnValue") if isinstance(acts[0], dict) else None
         return val if isinstance(val, dict) else {}
+
+    def gql_live(self, prefix: str) -> bool:
+        """Whether executeGraphQL actually runs on this prefix, cached.
+
+        A site can classify as Aura yet have the uiapi GraphQL bridge disabled;
+        there the count matrix must fall back to the classic getItems path
+        rather than reporting every object as a dropped transport. A single
+        `User { totalCount }` probe decides it: a dict with a `data.uiapi`
+        envelope means GraphQL executed (even if the user can read nothing),
+        an empty/absent envelope means the action itself did not run.
+        """
+        if prefix in self._gql_live:
+            return self._gql_live[prefix]
+        live = False
+        try:
+            value = self.gql(
+                prefix, "query q { uiapi { query { User { totalCount } } } }")
+            live = isinstance((value or {}).get("data"), dict) \
+                and "uiapi" in value["data"]
+        except (BudgetExceeded, HostNotAllowed):
+            raise
+        except Exception:  # noqa: BLE001
+            live = False
+        self._gql_live[prefix] = live
+        return live
 
     @property
     def requests(self) -> int:

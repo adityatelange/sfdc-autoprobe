@@ -185,6 +185,78 @@ def _single_count(f: Fetcher, prefix: str, obj: str) -> Verdict:
     msgs = [str(e.get("message", "")) for e in obj_errs]
     return classify_cell(obj, block.get(obj), msgs)
 
+
+# Classic (pre-GraphQL) count path. Salesforce exposes the same guest-reachable
+# counts through the Aura list data provider that backs record lists; aura-
+# inspector uses it as its primary count path. We use it only as a fallback for
+# GraphQL-disabled prefixes, mapping its result back onto the same typed Verdict
+# model so provenance (via getItems) is the only thing that changes.
+_GETITEMS_DESC = (
+    "serviceComponent://ui.force.components.controllers.lists."
+    "selectableListDataProvider.SelectableListDataProviderController/"
+    "ACTION$getItems")
+
+
+def _getitems_params(obj: str) -> dict:
+    return {"entityNameOrId": obj, "layoutType": "COMPACT", "pageSize": 1,
+            "currentPage": 1, "useTimeout": False, "getCount": True,
+            "enableRowActions": False}
+
+
+def _count_via_getitems(f: Fetcher, prefix: str, obj: str) -> Verdict:
+    """Count one object via the classic getItems provider, typed like GraphQL.
+
+    `getCount:true` returns `totalCount`; the single requested page proves
+    readability the way `edges` does in the GraphQL path. A SUCCESS with a
+    count but no rows is `countable_not_readable`; an action error is routed
+    through `classify_cell` so FieldUndefined / OPERATION_TOO_LARGE / the
+    SObjectException context shape keep their own verdicts. The note records
+    the provenance so the matrix shows the count did not come from GraphQL.
+    """
+    try:
+        resp = f.aura(prefix, _GETITEMS_DESC, _getitems_params(obj))
+    except (BudgetExceeded, HostNotAllowed):
+        raise
+    except Exception as exc:  # noqa: BLE001
+        return Verdict(obj, V_TRANSPORT_DROPPED,
+                       note=f"getItems {type(exc).__name__}")
+    body = getattr(resp, "body", "") or ""
+    try:
+        act = (json.loads(body).get("actions") or [{}])[0]
+    except Exception:  # noqa: BLE001
+        return Verdict(obj, V_TRANSPORT_DROPPED, note="getItems unparsed")
+    if not isinstance(act, dict):
+        return Verdict(obj, V_TRANSPORT_DROPPED, note="getItems unparsed")
+    if act.get("state") == "ERROR":
+        errs = act.get("error") or []
+        msg = ""
+        if isinstance(errs, list) and errs and isinstance(errs[0], dict):
+            msg = str(errs[0].get("message", ""))
+        elif isinstance(act.get("message"), str):
+            msg = act["message"]
+        v = classify_cell(obj, None, [msg] if msg else [])
+        v.note = (v.note + " " if v.note else "") + "via getItems"
+        return v
+    rv = act.get("returnValue")
+    if not isinstance(rv, dict):
+        return Verdict(obj, V_TRANSPORT_DROPPED, note="getItems no returnValue")
+    tc = rv.get("totalCount")
+    rows = None
+    for key in ("records", "result", "items", "lists"):
+        if isinstance(rv.get(key), list):
+            rows = rv[key]
+            break
+    node: dict = {}
+    if isinstance(tc, int):
+        node["totalCount"] = tc
+    if rows is not None:
+        # Mirror the GraphQL `edges` shape so classify_cell derives the same
+        # countable-vs-readable distinction from the returned page.
+        node["edges"] = [{"node": r} for r in rows]
+    v = classify_cell(obj, node if node else None, [])
+    v.note = (v.note + " " if v.note else "") + "via getItems"
+    return v
+
 MAGIC = {
     b"\xff\xd8\xff": "jpeg", b"\x89PNG\r\n\x1a\n": "png",
     b"%PDF-": "pdf", b"PK\x03\x04": "zip/docx", b"GIF89a": "gif",
@@ -430,13 +502,30 @@ def counts(f: Fetcher, prefix: str, objects: list[str], out: PrefixInfo,
             msgs = [str(e.get("message", "")) for e in obj_errs]
             out.objects[o] = classify_cell(o, block.get(o), msgs)
 
+    # A prefix can be Aura yet have the uiapi GraphQL bridge disabled; there the
+    # whole batch comes back transient (empty responses -> transport_dropped).
+    # Probe GraphQL liveness once, and when it is dead fall back to the classic
+    # getItems count path so these cells get a real verdict instead of looking
+    # like dropped transport. Checked only when something is actually transient,
+    # so GraphQL-healthy sites pay nothing.
     transient = [o for o, v in out.objects.items()
                  if v.verdict in TRANSIENT_VERDICTS]
+    gql_dead = False
+    if transient:
+        try:
+            gql_dead = not f.gql_live(prefix)
+        except (BudgetExceeded, HostNotAllowed):
+            raise
+        except Exception:  # noqa: BLE001
+            gql_dead = False
+        if gql_dead:
+            out.access["count_fallback"] = "getItems (GraphQL disabled)"
     for o in transient:
         best: Verdict | None = None
         for attempt in range(max(1, retries)):
             try:
-                got = _single_count(f, prefix, o)
+                got = (_count_via_getitems(f, prefix, o) if gql_dead
+                       else _single_count(f, prefix, o))
             except (BudgetExceeded, HostNotAllowed):
                 raise
             except Exception as exc:  # noqa: BLE001
