@@ -1147,6 +1147,15 @@ def list_views(f: Fetcher, prefix: str, out: PrefixInfo,
     for an object, then `getItems` per view checks whether the guest actually
     gets records back (`recordIdActionsList` non-empty) and its `totalCount`.
     Stage two reads record data, so it is skipped under `--counts-only`.
+
+    Serial by design - NOT batched like describe/class_oracle. At the current
+    caps (3 objects x 5 views) batching would save ~16 requests, which is noise
+    on a real run; keeping it serial preserves per-view interrupt granularity
+    and keeps each getItems record-read response discrete (stage two returns
+    recordIdActionsList per view). Revisit only if max_objects/max_views are
+    raised significantly or list_views becomes a measured bottleneck; the
+    pragmatic middle ground then is to batch stage one only (getInitialListViews
+    is pure metadata) and keep stage two serial.
     """
     objs = [o for o, v in out.objects.items() if (v.count or 0) > 0][:max_objects]
     for obj in objs:
@@ -1174,17 +1183,23 @@ def list_views(f: Fetcher, prefix: str, out: PrefixInfo,
         out.access.setdefault("list_views", {})[obj] = entry
 
 
-def _parse_list_views(body: str) -> list[dict]:
+def _list_views_from_rv(rv) -> list[dict]:
     """Pull {name, id} from a getInitialListViews returnValue.listViews."""
+    views = (rv or {}).get("listViews") if isinstance(rv, dict) else None
+    if isinstance(views, list):
+        return [{"name": v.get("label") or v.get("name"), "id": v.get("id")}
+                for v in views if isinstance(v, dict)
+                and (v.get("label") or v.get("name"))]
+    return []
+
+
+def _parse_list_views(body: str) -> list[dict]:
+    """Pull {name, id} from a getInitialListViews response BODY."""
     try:
         act = ((json.loads(body).get("actions") or [{}])[0]) or {}
-        rv = act.get("returnValue") or {}
-        views = rv.get("listViews")
-        if isinstance(views, list):
-            return [{"name": v.get("label") or v.get("name"),
-                     "id": v.get("id")}
-                    for v in views if isinstance(v, dict)
-                    and (v.get("label") or v.get("name"))]
+        views = _list_views_from_rv(act.get("returnValue"))
+        if views:
+            return views
     except Exception:  # noqa: BLE001
         pass
     # Fallback: scrape names/ids from an unexpected shape.
@@ -1194,15 +1209,34 @@ def _parse_list_views(body: str) -> list[dict]:
            [{"name": None, "id": i} for i in ids[:10]]
 
 
+def _lv_items_params(obj: str, filter_name: str) -> dict:
+    """getItems params for one (object, view)."""
+    return {"filterName": filter_name, "entityName": obj,
+            "pageSize": 50, "layoutType": "LIST",
+            "getCount": True, "enableRowActions": False, "offset": 0}
+
+
+def _parse_list_view_items(act: dict | None) -> dict:
+    """Interpret a getItems action dict: does the guest get records, how many?
+    `act` is a full action dict (state/returnValue), None if the call had no
+    reply. Shared by the batched and single-call paths."""
+    if act is None:
+        return {"records": False, "state": "no_reply"}
+    if not isinstance(act, dict):
+        return {"records": False, "state": "unparsed"}
+    if act.get("state") != "SUCCESS":
+        return {"records": False, "state": act.get("state", "")}
+    rv = act.get("returnValue") or {}
+    rows = rv.get("recordIdActionsList")
+    n = len(rows) if isinstance(rows, list) else 0
+    return {"records": n > 0, "returned": n, "total": rv.get("totalCount")}
+
+
 def _validate_list_view(f: Fetcher, prefix: str, obj: str,
                         filter_name: str) -> dict:
     """getItems for one view: does the guest get records, and how many?"""
     try:
-        resp = f.aura(prefix, _LVDATA_DESC,
-                      {"filterName": filter_name, "entityName": obj,
-                       "pageSize": 50, "layoutType": "LIST",
-                       "getCount": True, "enableRowActions": False,
-                       "offset": 0})
+        resp = f.aura(prefix, _LVDATA_DESC, _lv_items_params(obj, filter_name))
     except (BudgetExceeded, HostNotAllowed):
         raise
     except Exception as exc:  # noqa: BLE001
@@ -1210,12 +1244,6 @@ def _validate_list_view(f: Fetcher, prefix: str, obj: str,
     try:
         act = ((json.loads(getattr(resp, "body", "") or "").get("actions")
                 or [{}])[0]) or {}
-        if act.get("state") != "SUCCESS":
-            return {"records": False, "state": act.get("state", "")}
-        rv = act.get("returnValue") or {}
-        rows = rv.get("recordIdActionsList")
-        n = len(rows) if isinstance(rows, list) else 0
-        return {"records": n > 0, "returned": n,
-                "total": rv.get("totalCount")}
     except Exception:  # noqa: BLE001
         return {"records": False, "state": "unparsed"}
+    return _parse_list_view_items(act)
