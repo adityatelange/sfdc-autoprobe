@@ -189,23 +189,41 @@ def class_oracle(f: Fetcher, prefix: str, out: PrefixInfo,
                  "Decimal", "void", "Set"}
     classes = [c for c in sorted({m.cls for m in out.methods})
                if c not in framework][:max_classes]
+    if not classes:
+        return
+    # Probe every class in ONE batched POST (was one POST per class). Each
+    # action is an ApexActionController execute of a method that cannot exist,
+    # so the error shape reveals whether the CLASS resolves - without running
+    # any real method. oracle_state reads the per-action error, so we ask for
+    # the full action dicts (full=True) and wrap each in a single-action
+    # envelope for oracle_state, preserving the exact behaviour of the old
+    # per-class parse.
+    actions = []
     for cls in classes:
         namespace, classname = split_apex_class(cls)
-        try:
-            resp = f.aura(prefix, "aura://ApexActionController/ACTION$execute",
-                          {"namespace": namespace, "classname": classname,
-                           "method": "autoprobe_probe_no_such_method",
-                           "params": {}, "cacheable": False,
-                           "isContinuation": False})
-            body = getattr(resp, "body", "") or ""
-            state = oracle_state(body)
-            out.access.setdefault("class_oracle", {})[cls] = state
-            if state == "unknown":
-                out.access.setdefault("class_oracle_detail", {})[cls] = short(body, 160)
-        except (BudgetExceeded, HostNotAllowed):
-            raise
-        except Exception as exc:  # noqa: BLE001
+        actions.append(
+            ("aura://ApexActionController/ACTION$execute",
+             {"namespace": namespace, "classname": classname,
+              "method": "autoprobe_probe_no_such_method",
+              "params": {}, "cacheable": False, "isContinuation": False}))
+    try:
+        acts = f.aura_batch(prefix, actions, full=True)
+    except (BudgetExceeded, HostNotAllowed):
+        raise
+    except Exception as exc:  # noqa: BLE001
+        for cls in classes:
             out.access.setdefault("class_oracle", {})[cls] = type(exc).__name__
+        return
+    for cls, act in zip(classes, acts):
+        if act is None:
+            out.access.setdefault("class_oracle", {})[cls] = "no_reply"
+            continue
+        body = json.dumps({"actions": [act]})
+        state = oracle_state(body)
+        out.access.setdefault("class_oracle", {})[cls] = state
+        if state == "unknown":
+            out.access.setdefault("class_oracle_detail", {})[cls] = short(
+                body, 160)
 
 
 def probe_state(message: str) -> str:

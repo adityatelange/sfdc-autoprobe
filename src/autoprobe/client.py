@@ -285,33 +285,107 @@ class Fetcher:
             "callingDescriptor": "UNKNOWN", "params": params}]}
         use_fwuid = fwuid or self.fwuid
 
-        cached = self._aura_endpoint.get(prefix)
-        if cached:
-            url = self.url(prefix + cached)
-            resp = self._aura_post(url, message, use_fwuid)
-        else:
-            # Try the candidate endpoints in order until one answers; remember
-            # the winner so the chain runs once per prefix, not per request.
-            resp = None
-            url = self.url(prefix + AURA_PATHS[0])
-            for path in AURA_PATHS:
-                attempt = self._aura_post(self.url(prefix + path), message,
-                                          use_fwuid)
-                if resp is None:
-                    resp = attempt          # keep the first as a fallback
-                if self._aura_ok(attempt):
-                    self._aura_endpoint[prefix] = path
-                    resp = attempt
-                    url = self.url(prefix + path)
-                    break
-
+        resp = self._aura_send(prefix, message, use_fwuid)
         body = getattr(resp, "body", "") or ""
         # stale/placeholder fwuid -> harvest and retry once
         if fwuid is None and "clientOutOfSync" in body:
             real = self.harvest_fwuid(prefix)
             if real and real != self.fwuid:
                 self.fwuid = real
-                resp = self._aura_post(url, message, real)
+                resp = self._aura_send(prefix, message, real)
+        return resp
+
+    def aura_batch(self, prefix: str, actions: list[tuple[str, dict]],
+                   *, chunk: int = 100, full: bool = False,
+                   fwuid: str | None = None) -> list[Any]:
+        """Send many Aura actions with as few POSTs as possible: up to `chunk`
+        actions per request (aura-inspector batches up to 100), instead of one
+        POST each. Results align 1:1 with `actions` (None where an action had no
+        reply), so an N-object describe or oracle sweep costs ~N/100 requests,
+        not N.
+
+        `actions` is a list of (descriptor, params). Each gets a unique id so
+        responses are matched back by id, not position (Aura may reorder/drop).
+        With full=False each result is the action's returnValue; with full=True
+        it is the whole action dict (state/error/returnValue), for callers like
+        the oracle that read the per-action error, not the returnValue.
+        """
+        results: list[Any] = [None] * len(actions)
+        if not actions:
+            return results
+        use_fwuid = fwuid or self.fwuid
+        for start in range(0, len(actions), max(1, chunk)):
+            group = actions[start:start + max(1, chunk)]
+            # id "<global-index>;a" keeps ids unique across the whole batch and
+            # lets us index straight back into results.
+            msg = {"actions": [
+                {"id": f"{start + j};a", "descriptor": desc,
+                 "callingDescriptor": "UNKNOWN", "params": params}
+                for j, (desc, params) in enumerate(group)]}
+            resp = self._aura_send(prefix, msg, use_fwuid)
+            body = getattr(resp, "body", "") or ""
+            if fwuid is None and "clientOutOfSync" in body:
+                real = self.harvest_fwuid(prefix)
+                if real and real != self.fwuid:
+                    self.fwuid = use_fwuid = real
+                    resp = self._aura_send(prefix, msg, real)
+                    body = getattr(resp, "body", "") or ""
+            try:
+                payload = json.loads(body or "{}")
+            except Exception:  # noqa: BLE001
+                payload = {}
+            filled = 0
+            for act in (payload.get("actions") or []):
+                if not isinstance(act, dict):
+                    continue
+                try:
+                    idx = int(str(act.get("id", "")).split(";", 1)[0])
+                except (ValueError, TypeError):
+                    continue
+                if 0 <= idx < len(results):
+                    results[idx] = act if full else act.get("returnValue")
+                    filled += 1
+            # Fallback: a batch POST that yielded NOTHING usable (non-JSON, an
+            # error/HTML page, or a server that rejected the multi-action POST
+            # outright) would otherwise drop the whole chunk. Resend this chunk
+            # one action per POST via the single-action path, which has its own
+            # endpoint/fwuid handling - recovering correctness at serial cost,
+            # but only for the chunk that failed.
+            if filled == 0:
+                self._aura_fallback(prefix, group, results, start, full)
+        return results
+
+    def _aura_fallback(self, prefix: str, group: list, results: list,
+                       start: int, full: bool) -> None:
+        """Serial retry for a batch chunk that returned no usable actions.
+        Uses the single-action aura() path (fwuid=None lets it self-heal a
+        stale fwuid), so each action gets the same treatment as an unbatched
+        call."""
+        for j, (desc, params) in enumerate(group):
+            resp = self.aura(prefix, desc, params)
+            try:
+                acts = json.loads(getattr(resp, "body", "") or "{}").get(
+                    "actions") or []
+            except Exception:  # noqa: BLE001
+                acts = []
+            if acts and isinstance(acts[0], dict):
+                results[start + j] = (acts[0] if full
+                                      else acts[0].get("returnValue"))
+
+    def _aura_send(self, prefix: str, message: dict, fwuid: str) -> Any:
+        """POST a (possibly multi-action) Aura message, resolving/caching the
+        endpoint for this prefix the same way aura() does."""
+        cached = self._aura_endpoint.get(prefix)
+        if cached:
+            return self._aura_post(self.url(prefix + cached), message, fwuid)
+        resp = None
+        for path in AURA_PATHS:
+            attempt = self._aura_post(self.url(prefix + path), message, fwuid)
+            if resp is None:
+                resp = attempt
+            if self._aura_ok(attempt):
+                self._aura_endpoint[prefix] = path
+                return attempt
         return resp
 
     def config(self, prefix: str) -> Any:

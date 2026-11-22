@@ -477,48 +477,64 @@ SAFE_TYPES = {"String", "TextArea", "Picklist", "DateTime", "Date", "Boolean",
               "Url", "Time", "AutoNumber"}
 
 
+_OBJECT_INFO_DESC = "aura://RecordUiController/ACTION$getObjectInfo"
+
+
+def _fields_from_object_info(rv, obj: str, raw: str = "") -> list[str]:
+    """Extract safe, non-compound field API names from a getObjectInfo
+    returnValue (falling back to a regex over the raw body)."""
+    names: list[str] = []
+    fields = (rv or {}).get("fields") if isinstance(rv, dict) else None
+    fields = fields or {}
+    items = (list(fields.values()) if isinstance(fields, dict)
+             else [x for x in fields if isinstance(x, dict)])
+    for meta in items:
+        if not isinstance(meta, dict):
+            continue
+        if meta.get("compound"):
+            continue
+        if meta.get("dataType") not in SAFE_TYPES:
+            continue
+        if meta.get("apiName"):
+            names.append(meta["apiName"])
+    if not names and raw:
+        names = re.findall(r'"apiName"\s*:\s*"([A-Za-z0-9_]+)"', raw)
+    return [n for n in dict.fromkeys(names)
+            if n and n != obj and n != "Id"
+            and not any(k.lower() in n.lower() for k in SKIP_FIELDS)][:90]
+
+
 def describe(f: Fetcher, prefix: str, out: PrefixInfo, obj: str) -> list[str]:
     """Field API names for an object, cached in out.access['field_cache']."""
     cache = out.access.setdefault("field_cache", {})
     if obj in cache:
         return cache[obj]
-    names: list[str] = []
     try:
-        resp = f.aura(prefix,
-                      "aura://RecordUiController/ACTION$getObjectInfo",
-                      {"objectApiName": obj})
-        payload = json.loads(getattr(resp, "body", "") or "{}")
-        rv = (payload.get("actions") or [{}])[0].get("returnValue") or {}
-        fields = rv.get("fields") or {}
-        items = (list(fields.values()) if isinstance(fields, dict)
-                 else [x for x in fields if isinstance(x, dict)])
-        for meta in items:
-            if not isinstance(meta, dict):
-                continue
-            if meta.get("compound"):
-                continue
-            if meta.get("dataType") not in SAFE_TYPES:
-                continue
-            if meta.get("apiName"):
-                names.append(meta["apiName"])
+        resp = f.aura(prefix, _OBJECT_INFO_DESC, {"objectApiName": obj})
+        raw = getattr(resp, "body", "") or ""
+        rv = (json.loads(raw or "{}").get("actions") or [{}])[0].get(
+            "returnValue") or {}
     except Exception:  # noqa: BLE001
-        names = []
-    if not names:
-        names = re.findall(r'"apiName"\s*:\s*"([A-Za-z0-9_]+)"',
-                           getattr(resp, "body", "") or "") if 'resp' in dir() else []
-    names = [n for n in dict.fromkeys(names)
-             if n and n != obj and n != "Id"
-             and not any(k.lower() in n.lower() for k in SKIP_FIELDS)]
-    cache[obj] = names[:90]
+        rv, raw = {}, ""
+    cache[obj] = _fields_from_object_info(rv, obj, raw)
     return cache[obj]
 
 
 def fields(f: Fetcher, prefix: str, out: PrefixInfo,
            max_describe: int = 5) -> None:
     targets = [o for o, v in out.objects.items()
-               if (v.count or 0) > 0 or PII_NAME_RE.search(o)]
-    for o in targets[:max_describe]:
-        names = describe(f, prefix, out, o)
+               if (v.count or 0) > 0 or PII_NAME_RE.search(o)][:max_describe]
+    cache = out.access.setdefault("field_cache", {})
+    # Describe all targets in ONE batched POST (was one POST per object).
+    todo = [o for o in targets if o not in cache]
+    if todo:
+        rvs = f.aura_batch(
+            prefix,
+            [(_OBJECT_INFO_DESC, {"objectApiName": o}) for o in todo])
+        for o, rv in zip(todo, rvs):
+            cache[o] = _fields_from_object_info(rv, o)
+    for o in targets:
+        names = cache.get(o) or []
         if names:
             out.access.setdefault("fields", {})[o] = names
 

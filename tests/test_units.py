@@ -962,6 +962,90 @@ def test_aura_endpoint_resolution() -> int:
     return 3
 
 
+def test_aura_batch() -> int:
+    """aura_batch sends up to `chunk` actions per POST and maps each response
+    back to its action by the echoed id - out of order and with gaps - instead
+    of one POST per action."""
+    import json as _json
+    import tempfile as _tmp
+    with _tmp.TemporaryDirectory() as td:
+        f = Fetcher(Path(td), scheme="http", budget=0, rate=0)
+        f.bind("h")
+        f._aura_endpoint["/p"] = "/aura"   # pre-resolve, skip the walk
+        posts: list[list[int]] = []
+
+        def fake_post(url, message, fwuid):
+            ids = [int(a["id"].split(";")[0]) for a in message["actions"]]
+            posts.append(ids)
+            # Echo each id with a returnValue of its index, but SHUFFLE order
+            # and DROP id 1 to prove mapping is by id, not position.
+            acts = [{"id": f"{i};a", "state": "SUCCESS", "returnValue": i * 10}
+                    for i in reversed(ids) if i != 1]
+            return Resp(200, {}, _json.dumps({"actions": acts}), url)
+
+        f._aura_post = fake_post  # type: ignore[assignment]
+
+        # 5 actions, chunk 2 -> 3 POSTs (2+2+1)
+        actions = [("aura://X/ACTION$y", {"i": i}) for i in range(5)]
+        res = f.aura_batch("/p", actions, chunk=2)
+        assert len(res) == 5, res
+        assert len(posts) == 3, posts            # 3 POSTs, not 5
+        assert posts == [[0, 1], [2, 3], [4]], posts
+        # id 1 was dropped by the server -> None; others mapped by id
+        assert res[0] == 0 and res[1] is None, res
+        assert res[2] == 20 and res[3] == 30 and res[4] == 40, res
+
+        # default chunk packs 100 actions into ONE POST
+        posts.clear()
+        big = [("aura://X/ACTION$y", {}) for _ in range(100)]
+        f.aura_batch("/p", big)
+        assert len(posts) == 1 and len(posts[0]) == 100, len(posts)
+
+        # empty input -> no POST, empty result
+        posts.clear()
+        assert f.aura_batch("/p", []) == []
+        assert posts == [], posts
+    return 7
+
+
+def test_aura_batch_fallback() -> int:
+    """When a batch POST returns NOTHING usable (error page / rejected batch),
+    the chunk is resent one action per POST via the single-action path, so
+    results are still recovered. A chunk that returns something does NOT fall
+    back."""
+    import json as _json
+    import tempfile as _tmp
+    with _tmp.TemporaryDirectory() as td:
+        f = Fetcher(Path(td), scheme="http", budget=0, rate=0)
+        f.bind("h")
+        f._aura_endpoint["/p"] = "/aura"
+        calls = {"multi": 0, "single": 0}
+
+        def fake_post(url, message, fwuid):
+            acts = message["actions"]
+            if len(acts) > 1:
+                # the server rejects multi-action POSTs: HTML error, no actions
+                calls["multi"] += 1
+                return Resp(500, {}, "<html>batch rejected</html>", url)
+            # single-action path works; key the value off the PARAMS (as a real
+            # server would), since aura() always sends a fixed id "1;a".
+            calls["single"] += 1
+            i = acts[0]["params"]["i"]
+            return Resp(200, {}, _json.dumps(
+                {"actions": [{"id": acts[0]["id"], "state": "SUCCESS",
+                              "returnValue": i * 100}]}), url)
+
+        f._aura_post = fake_post  # type: ignore[assignment]
+
+        actions = [("aura://X/ACTION$y", {"i": i}) for i in range(3)]
+        res = f.aura_batch("/p", actions)        # one 3-action batch
+        # batch POST failed -> fell back to 3 single POSTs, all recovered
+        assert calls["multi"] == 1, calls
+        assert calls["single"] == 3, calls
+        assert res == [0, 100, 200], res
+    return 3
+
+
 def main() -> int:
     total = 0
     for fn in (test_classify_method, test_oracle_state,
@@ -979,7 +1063,8 @@ def main() -> int:
                test_debug_mode, test_set_debug_mode, test_debug_finding,
                test_probe_denied,
                test_concurrent_budget_gate, test_fetcher_clone_isolation,
-               test_aura_endpoint_resolution):
+               test_aura_endpoint_resolution, test_aura_batch,
+               test_aura_batch_fallback):
         n = fn()
         print(f"PASS {fn.__name__} ({n})")
         total += n
