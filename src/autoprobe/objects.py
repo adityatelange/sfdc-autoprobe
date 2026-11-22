@@ -1012,6 +1012,92 @@ def data_api(f: Fetcher, prefix: str, out: PrefixInfo) -> None:
             pass
 
 
+_SOAP_ENV = (
+    '<?xml version="1.0" encoding="utf-8"?>'
+    '<soapenv:Envelope '
+    'xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" '
+    'xmlns:urn="urn:partner.soap.sforce.com">'
+    "{header}<soapenv:Body>{body}</soapenv:Body>"
+    "</soapenv:Envelope>")
+
+
+def soap_api(f: Fetcher, prefix: str, out: PrefixInfo,
+             version: str = "59.0") -> None:
+    """Probe the SOAP partner API, reported honestly by context.
+
+    The SOAP login endpoint answers on essentially every org, so mere
+    reachability is a near-constant, not an exposure - we record it as
+    `reachable (auth required)`, never as a finding. The real signal is
+    whether a supplied `--sid` actually transacts over SOAP: a `getUserInfo`
+    call (a pure read) carrying the session header that returns a parsed
+    `getUserInfoResponse` means the session is live on this API, parallel to
+    the REST-with-SID check. Without a SID only the reachability bit is set.
+    """
+    base = prefix.rstrip("/")
+    endpoint = f"{base}/services/Soap/u/{version}"
+    url = f.url(endpoint)
+    sid = getattr(f, "sid", "") or ""
+
+    if sid:
+        header = (f"<soapenv:Header><urn:SessionHeader>"
+                  f"<urn:sessionId>{sid}</urn:sessionId>"
+                  f"</urn:SessionHeader></soapenv:Header>")
+        body = _SOAP_ENV.format(header=header,
+                                body="<urn:getUserInfo/>")
+        action = "getUserInfo"
+    else:
+        # No credentials: a minimal getServerTimestamp just to observe that
+        # the SOAP endpoint is wired up. It will fault (no session), which is
+        # the expected, non-exploitable reachability signal.
+        body = _SOAP_ENV.format(header="",
+                                body="<urn:getServerTimestamp/>")
+        action = "getServerTimestamp"
+
+    try:
+        r = f.t.request("POST", url, data=body.encode(),
+                        headers={"Content-Type": "text/xml; charset=UTF-8",
+                                 "SOAPAction": '""'})
+    except (BudgetExceeded, HostNotAllowed):
+        raise
+    except Exception as exc:  # noqa: BLE001
+        out.access["soap_api"] = type(exc).__name__
+        return
+
+    ctype = ""
+    for k, v in (getattr(r, "headers", {}) or {}).items():
+        if str(k).lower() == "content-type":
+            ctype = str(v)
+            break
+    rbody = getattr(r, "body", "") or ""
+    # A real SOAP endpoint answers with an XML content-type, or at least a
+    # SOAP envelope/fault in the body. A plain HTML 404 (body starts with
+    # "<html>") is not SOAP, so a bare leading "<" is not enough.
+    is_soap = "xml" in ctype.lower() or any(
+        marker in rbody for marker in ("soapenv:", "Envelope", "Fault",
+                                       "getUserInfoResponse",
+                                       "getServerTimestampResponse"))
+    out.access["soap_api"] = f"status={r.status}"
+
+    if not is_soap:
+        # Not a SOAP endpoint (404/HTML/redirect): nothing wired up here.
+        out.access["soap_api"] = f"status={r.status} not_soap"
+        return
+
+    if sid and r.status == 200 and "getUserInfoResponse" in rbody:
+        # The session genuinely transacts over SOAP - a real signal.
+        out.access["soap_api"] = "session_valid"
+        out.access["soap_api_detail"] = {
+            "endpoint": endpoint, "action": action,
+            "authenticated": True}
+        return
+
+    # Reachable but credential-gated: the common, non-exploitable case.
+    out.access["soap_api"] = "reachable (auth required)"
+    out.access["soap_api_detail"] = {
+        "endpoint": endpoint, "action": action,
+        "status": r.status, "authenticated": bool(sid)}
+
+
 def apex_rest(f: Fetcher, prefix: str, out: PrefixInfo) -> None:
     """Probe the Apex REST/servlet bases (Aura prefixes skip classify)."""
     for path in ("/services/apexrest/", "/apex/"):
@@ -1221,6 +1307,8 @@ def access_paths(f: Fetcher, prefix: str, out: PrefixInfo,
     self_registration(f, prefix, out)
     object_home_urls(f, prefix, out)
     apex_rest(f, prefix, out)
+    soap_api(f, prefix, out,
+             version=str(out.access.get("data_api_version") or "59.0"))
     classic_controllers(f, prefix, out, include_records=include_records)
     document_path(f, prefix, out)
     list_views(f, prefix, out, include_records=include_records)

@@ -63,7 +63,12 @@ sfdc-autoprobe --seed https://host/ --authorized --discover --insecure
 2. capture the **per-site** object map (`getConfigData`/`getCurrentApp`
    `apiNamesToKeyPrefixes` + `supportedEntities`, REST `/sobjects`, all
    `EntityDefinition` pages, `--types FILE`)
-3. count matrix - one typed verdict per object, never an empty cell:
+3. count matrix - GraphQL-first, with a classic `getItems` fallback on
+   prefixes where the uiapi GraphQL bridge is disabled (detected with one
+   `User{totalCount}` liveness probe; cells that would otherwise read as
+   `transport_dropped` are re-counted through
+   `SelectableListDataProviderController/getItems` and tagged `via getItems`).
+   One typed verdict per object, never an empty cell:
    `n` (guest-readable rows came back with the count), `0` (countable but
    empty), `countable_not_readable` (`totalCount>0` but zero readable rows,
    the `RecordType` shape), `not_in_schema` (object absent from this site's
@@ -82,8 +87,10 @@ sfdc-autoprobe --seed https://host/ --authorized --discover --insecure
 7. access paths: guest identity, guest debug-mode flag, list views,
    self-registration, LWR bridge/data, Apex REST `/services/apexrest/` and
    `/apex/` (Aura included), classic read-only controllers (`getItems`,
-   `getLookupItems`), `getPageComponent` document path, and the Services Data
-   API version/sobjects index
+   `getLookupItems`), `getPageComponent` document path, the Services Data
+   API version/sobjects index, and a SOAP partner-API probe (reachability is
+   reported `reachable (auth required)`, never a finding; with `--sid` a
+   `getUserInfo` read that transacts raises `session_valid`)
 8. Apex descriptors: LWR view bundles automatically; Aura via route table,
    pageLoader, captured defs (see below)
 9. class-existence oracle on every discovered class - **never executes a method**
@@ -113,7 +120,7 @@ silent `methods=0`. `--probe-read` on a VF/other prefix records `probe_skipped`.
 
 | Query | What comes back | Stored |
 | --- | --- | --- |
-| object counts | `first:1 { totalCount edges { node { Id } } }` | count plus whether rows are actually readable (`edges`) |
+| object counts | `first:1 { totalCount edges { node { Id } } }`, or classic `getItems` (`getCount:true, pageSize:1`) where GraphQL is off | count plus whether rows are actually readable (`edges`, or the returned page) |
 | `EntityDefinition` | API names | names |
 | field describe | field metadata | names |
 | file layer | `ContentVersion(first:5)` metadata | id/name/size |
@@ -124,6 +131,7 @@ silent `methods=0`. `--probe-read` on a VF/other prefix records `probe_skipped`.
 | doc titles | `ContentDocument(first:N)` | up to N id/title pairs |
 | history | ≤3 objects × 3 rows, `OldvalString`/`NewvalString` | ≤9 rows |
 | access paths | guest user id, list-view names/ids, Data API version/sobject names | ids, names |
+| SOAP API | one `getServerTimestamp` (guest) or `getUserInfo` (with `--sid`) to `/services/Soap/u/vXX` | `reachable`/`session_valid` verdict, endpoint, never the SID |
 | Data API | version list, sobjects index | version, count, first 10 names |
 
 Record samples carry the object's full scalar field set (String, TextArea,
@@ -319,11 +327,21 @@ Done (already shipped in this release): model layer
   completeness gap instead of pretending to be clean.
 - Services Data API discovery stores version, count and names only, never
   records.
+- The count matrix is GraphQL-first; the `getItems` fallback fires only when a
+  cell is transient **and** `gql_live(prefix)` is false, so GraphQL-healthy
+  sites never pay for it. Fallback counts are tagged `via getItems` and mapped
+  through `classify_cell`, keeping the same typed verdicts (the returned page
+  stands in for `edges` to prove readability).
+- The SOAP probe never treats reachability as exposure: without `--sid` it
+  records `reachable (auth required)`; only a `--sid` `getUserInfo` that
+  returns `getUserInfoResponse` raises `session_valid`. An HTML/404 (no SOAP
+  envelope) is `not_soap`. The SID travels in the `<sessionId>` body header and
+  is never written to `access`/evidence.
 - Object-type discovery stays target-derived and unfiltered
   (`apiNamesToKeyPrefixes`, `supportedEntities`, `/sobjects`,
   `EntityDefinition`, `--types FILE`); never filter back to `__c` only.
-- `--sid` becomes `Cookie: sid=`; `--token` becomes `aura.token`; no login
-  flow is ever performed.
+- `--sid` becomes `Cookie: sid=` (and the SOAP `<sessionId>` header);
+  `--token` becomes `aura.token`; no login flow is ever performed.
 - File bodies fall back to the servlet when GraphQL has no `VersionData`.
 - Experience sites use `/prefix/s/` as the page root; never fetch `/prefix/`
   (it 301-loops and burns budget).
@@ -346,7 +364,7 @@ Done (already shipped in this release): model layer
 Both suites pass offline against the local mock:
 
 ```
-uv run python tests/test_units.py   -> 142 checks PASS
+uv run python tests/test_units.py   -> 210 checks PASS
 uv run python tests/test_smoke.py   -> 54 checks PASS
 ```
 
@@ -364,7 +382,7 @@ uv run python tests/test_smoke.py   -> 54 checks PASS
 
 ```bash
 uv run python tests/test_smoke.py      # 54 checks, local mock, no external traffic
-uv run python tests/test_units.py      # 142 checks, no network (incl. typed verdicts,
+uv run python tests/test_units.py      # 210 checks, no network (incl. typed verdicts,
                                        #  the denial-marker classifier and the
                                        #  login-gate promoted probe)
 ```
@@ -390,8 +408,8 @@ autoprobe/                       this package
 │   └── state.py                 per-site capture registry
 └── tests/
     ├── mock_server.py           local Experience Cloud mock
-    ├── test_smoke.py            40 end-to-end checks, no external traffic
-    └── test_units.py            119 unit checks, no network
+    ├── test_smoke.py            54 end-to-end checks, no external traffic
+    └── test_units.py            210 unit checks, no network
 ```
 
 Every run writes to `<--out>_<epoch>` (default `run-<host>_<epoch>`), e.g.

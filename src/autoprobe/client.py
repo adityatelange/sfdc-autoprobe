@@ -119,6 +119,9 @@ class Fetcher:
                  token: str = "null", sid: str = "", **transport_kw):
         self.out = out
         self.token = token or "null"
+        # Bare session id (no `sid=` prefix), for callers that need it in a
+        # body rather than the cookie - e.g. the SOAP <sessionId> header.
+        self.sid = sid[4:] if sid.startswith("sid=") else sid
         cookie = ""
         if sid:
             cookie = sid if sid.startswith("sid=") else f"sid={sid}"
@@ -151,6 +154,7 @@ class Fetcher:
         sib = object.__new__(Fetcher)
         sib.out = self.out
         sib.token = self.token
+        sib.sid = self.sid
         sib.t = self.t              # shared, thread-safe
         sib.scheme = self.scheme
         sib._reset_state()

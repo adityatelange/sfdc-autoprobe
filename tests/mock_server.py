@@ -135,6 +135,27 @@ class H(BaseHTTPRequestHandler):
                 {"returnValue": {"ok": True,
                                  "method": payload.get("method")}}))
 
+        # SOAP partner API: XML body, not form-encoded. A session header with
+        # the magic valid id transacts (getUserInfoResponse); anything else
+        # faults like a real credential-less call.
+        if "/services/Soap/u/" in path:
+            if "<urn:sessionId>VALIDSID</urn:sessionId>" in raw \
+                    and "getUserInfo" in raw:
+                body = ('<?xml version="1.0"?><soapenv:Envelope '
+                        'xmlns:soapenv="http://schemas.xmlsoap.org/soap/'
+                        'envelope/"><soapenv:Body><getUserInfoResponse>'
+                        "<result><userId>005000000000001</userId></result>"
+                        "</getUserInfoResponse></soapenv:Body>"
+                        "</soapenv:Envelope>")
+                return self._send(200, body, "text/xml; charset=utf-8")
+            fault = ('<?xml version="1.0"?><soapenv:Envelope '
+                     'xmlns:soapenv="http://schemas.xmlsoap.org/soap/'
+                     'envelope/"><soapenv:Body><soapenv:Fault>'
+                     "<faultcode>INVALID_SESSION_ID</faultcode>"
+                     "<faultstring>Invalid Session ID</faultstring>"
+                     "</soapenv:Fault></soapenv:Body></soapenv:Envelope>")
+            return self._send(500, fault, "text/xml; charset=utf-8")
+
         form = parse_qs(raw)
         if "message" in form:
             getattr(self.server, "aura_tokens", []).append(

@@ -31,7 +31,7 @@ from autoprobe.objects import (_count_via_getitems, _errors_for_object,  # noqa:
                                _is_denial_marker, _save_one_body, apex_rest,
                                classic_controllers, classify_cell, counts,
                                data_api, debug_mode, document_path,
-                               set_debug_mode, site_map)
+                               set_debug_mode, site_map, soap_api)
 from autoprobe.outputs import findings  # noqa: E402
 
 
@@ -843,6 +843,67 @@ def test_counts_getitems_fallback() -> int:
     return 7
 
 
+def test_soap_api() -> int:
+    """SOAP probe: reachability is never a finding; a live SID is the signal."""
+    class FakeT:
+        def __init__(self, status: int, body: str, ctype: str) -> None:
+            self.status, self.body, self.ctype = status, body, ctype
+            self.sent: dict = {}
+
+        def request(self, method: str, url: str, *, data=None,
+                    headers=None, follow=False):
+            self.sent = {"method": method, "url": url,
+                         "data": (data or b"").decode(errors="replace"),
+                         "headers": headers or {}}
+            return Resp(self.status, {"Content-Type": self.ctype},
+                        self.body, url)
+
+    class FakeF:
+        def __init__(self, t, sid: str = "") -> None:
+            self.t, self.sid = t, sid
+
+        def url(self, path: str) -> str:
+            return "http://example.test" + path
+
+    fault = ("<soapenv:Envelope><soapenv:Body><soapenv:Fault>"
+             "<faultcode>INVALID_SESSION_ID</faultcode>"
+             "</soapenv:Fault></soapenv:Body></soapenv:Envelope>")
+    userinfo = ("<soapenv:Envelope><soapenv:Body><getUserInfoResponse>"
+                "<result><userId>005x</userId></result>"
+                "</getUserInfoResponse></soapenv:Body></soapenv:Envelope>")
+
+    # No SID: endpoint faults (500 XML) -> reachable, never a finding.
+    t = FakeT(500, fault, "text/xml")
+    out = PrefixInfo(host="h", prefix="/p")
+    soap_api(FakeF(t), "/p", out, version="59.0")
+    assert out.access["soap_api"] == "reachable (auth required)", out.access
+    assert out.access["soap_api_detail"]["authenticated"] is False, out.access
+    assert "/services/Soap/u/59.0" in t.sent["url"], t.sent
+    assert "getServerTimestamp" in t.sent["data"], t.sent
+
+    # Valid SID that transacts -> session_valid (the real signal).
+    t = FakeT(200, userinfo, "text/xml; charset=utf-8")
+    out = PrefixInfo(host="h", prefix="/p")
+    soap_api(FakeF(t, sid="VALIDSID"), "/p", out)
+    assert out.access["soap_api"] == "session_valid", out.access
+    assert "<urn:sessionId>VALIDSID</urn:sessionId>" in t.sent["data"], t.sent
+    assert "getUserInfo" in t.sent["data"], t.sent
+
+    # SID present but session rejected -> reachable, not session_valid.
+    t = FakeT(500, fault, "text/xml")
+    out = PrefixInfo(host="h", prefix="/p")
+    soap_api(FakeF(t, sid="STALE"), "/p", out)
+    assert out.access["soap_api"] == "reachable (auth required)", out.access
+
+    # Not a SOAP endpoint (404 HTML) -> not_soap, no finding.
+    t = FakeT(404, "<html>nope</html>", "text/html")
+    out = PrefixInfo(host="h", prefix="/p")
+    soap_api(FakeF(t), "/p", out)
+    assert out.access["soap_api"].endswith("not_soap"), out.access
+    assert "soap_api_detail" not in out.access, out.access
+    return 11
+
+
 def test_denial_marker() -> int:
     """Short printable refusal text is a denial, never a tiny file."""
     assert _is_denial_marker(b"There was an error.")
@@ -1147,7 +1208,7 @@ def main() -> int:
     for fn in (test_classify_method, test_oracle_state,
                test_unsupported_layers, test_oracle_finding,               test_cli_bounds, test_verdict_typing,
                test_count_via_getitems, test_counts_getitems_fallback,
-               test_budgetless_transport,
+               test_soap_api, test_budgetless_transport,
                test_default_scope_seed_host, test_scope_text_and_wildcards,
                test_denial_marker, test_error_attribution,
                test_malformed_aura, test_proxy_wiring,
