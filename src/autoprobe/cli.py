@@ -658,10 +658,15 @@ def _run() -> int:
 
     started = time.monotonic()
     interrupted = False
-    # A live progress bar: one step per prefix, with a description naming the
-    # current prefix/phase and the running request count, so a slow phase reads
-    # as "working" instead of a hang. Auto-disabled when output is not a TTY
-    # (pipes/CI) and under --quiet, in which case phase()/advance are no-ops.
+    # A live progress bar. The bar tracks *steps* (classify, counts, field
+    # describe, …) - `est` is the per-prefix step estimate and the total is
+    # `est * len(prefixes)` - so it moves during a run instead of sitting at
+    # `0/1` for a single-prefix scan. The description names the current
+    # prefix/phase and the running request count. phase() self-corrects the
+    # total when a prefix runs more steps than estimated, and prefix
+    # completion returns unused estimate slack so the bar can reach the end.
+    # Auto-disabled when output is not a TTY (pipes/CI) and under --quiet, in
+    # which case phase()/advance are no-ops.
     use_status = not args.quiet and console.is_terminal
     progress = Progress(
         SpinnerColumn(style="probe"),
@@ -671,22 +676,43 @@ def _run() -> int:
         TimeElapsedColumn(),
         TextColumn("[progress.description]{task.description}"),
         console=console, transient=True, disable=not use_status)
-    task = progress.add_task("starting", total=len(prefixes))
-
+    # Steps a fully-featured aura prefix runs: classify, object map, counts,
+    # access paths, then history + samples, field describe, file layer, model
+    # layer, apex descriptors + class oracle (plus doc titles / read probes
+    # when enabled). Non-aura or failing prefixes run fewer; phase() and the
+    # completion block correct the total either way.
+    est = (4 + 2                                   # classify/map/counts/access + samples/apex
+           + (0 if args.no_fields else 1)
+           + (0 if args.no_files else 1)
+           + (0 if args.no_model else 1)
+           + (0 if args.no_oracle else 1)
+           + (1 if args.doc_titles else 0)
+           + (1 if args.probe_read and allow else 0))
     n_pfx = len(prefixes)
-    done_count = [0]
+    task = progress.add_task("starting", total=max(1, n_pfx * est))
+
+    total_steps = [max(1, n_pfx * est)]
+    phase_ran: dict[str, int] = {}
     progress_lock = threading.Lock()
 
     def phase(prefix: str, name: str) -> None:
         # One shared progress line. With workers>1 the per-prefix phase text is
         # less meaningful (several run at once), so we show the active prefix
-        # plus overall done/total and the global request count.
+        # plus the step count and the global request count. Each call is one
+        # bar step; a prefix running more steps than estimated grows the
+        # total on the fly so completed never exceeds it.
         req = (f"req {f.requests}/{args.budget}" if args.budget
                else f"req {f.requests}")
         with progress_lock:
             progress.update(task, description=(
                 f"[accent]{escape(prefix or '/')}[/] · {name} "
                 f"[muted]({req})[/]"))
+            ran = phase_ran.get(prefix, 0) + 1
+            phase_ran[prefix] = ran
+            if ran > est:
+                total_steps[0] += 1
+                progress.update(task, total=total_steps[0])
+            progress.advance(task, 1)
 
     def scan_prefix(i: int, prefix: str, fetch, p: PrefixInfo) -> None:
         """Full analysis of one prefix with its own Fetcher. Shared Transport
@@ -771,13 +797,16 @@ def _run() -> int:
                 p.errors.append(f"probe: {type(exc).__name__}")
 
         # Progress is a Live region; console.print lands above the bar and the
-        # bar redraws below it. Advancing marks this prefix done. Guarded so
+        # bar redraws below it. A finished prefix returns its unused step
+        # estimate to the total so the bar can still reach 100%. Guarded so
         # concurrent workers don't interleave a print with a bar redraw.
         with progress_lock:
             if not args.quiet:
                 progress.console.print(_prefix_line(p), soft_wrap=True)
-            done_count[0] += 1
-            progress.advance(task)
+            leftover = est - phase_ran.pop(prefix, 0)
+            if leftover > 0:
+                total_steps[0] -= leftover
+                progress.update(task, total=total_steps[0])
 
     # Pre-create one PrefixInfo per prefix in order, so run.prefixes keeps
     # prefix order no matter which worker finishes first.
