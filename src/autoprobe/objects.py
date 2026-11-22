@@ -526,6 +526,14 @@ def fields(f: Fetcher, prefix: str, out: PrefixInfo,
                if (v.count or 0) > 0 or PII_NAME_RE.search(o)][:max_describe]
     cache = out.access.setdefault("field_cache", {})
     # Describe all targets in ONE batched POST (was one POST per object).
+    # NOTE: the plural getObjectInfos(objectApiNames:[...]) was evaluated and
+    # rejected. Against a live org, a denied real object and a nonexistent one
+    # return byte-identical 403 FORBIDDEN, so it yields no access signal beyond
+    # 200-vs-403 (which singular getObjectInfo already gives) and no reliable
+    # not-in-schema code - only new parsing and an 8MB-truncation risk at large
+    # batch sizes. aura_batch already collapses the N singular describes into
+    # ~1 POST, so this stays on getObjectInfo. Don't "upgrade" it to the plural
+    # call unless a different host proves it returns distinguishing data.
     todo = [o for o in targets if o not in cache]
     if todo:
         rvs = f.aura_batch(
