@@ -910,29 +910,53 @@ def sample_records(f: Fetcher, prefix: str, out: PrefixInfo,
                and not o.endswith(skip)
                and o not in ("ContentDocument", "ContentVersion",
                              "Attachment", "Document")][:max_objects]
+    # On GraphQL-disabled prefixes the GraphQL record reads below return nothing,
+    # so sampling falls back to the classic getItems provider (the same
+    # inversion the count matrix and field describe already make). Probe once.
+    try:
+        gql_dead = not f.gql_live(prefix)
+    except (BudgetExceeded, HostNotAllowed):
+        raise
+    except Exception:  # noqa: BLE001
+        gql_dead = False
     saved = {}
+    used_fallback = False
     for obj in targets:
         take = min(n, out.objects[obj].count or n)
-        cols = list(describe(f, prefix, out, obj))
+        via = ""
         recs: list = []
-        for _ in range(10):
-            recs, bad = _records(f, prefix, obj, take,
-                                 ["Id"] + [f"{c} {{ value }}" for c in cols])
+        if not gql_dead:
+            cols = list(describe(f, prefix, out, obj))
+            for _ in range(10):
+                recs, bad = _records(f, prefix, obj, take,
+                                     ["Id"] + [f"{c} {{ value }}" for c in cols])
+                if recs:
+                    break
+                if not bad:
+                    break
+                cols = [c for c in cols if c not in bad]
+            if not recs:
+                recs, _ = _records(f, prefix, obj, take, ["Id", "Name { value }"])
+            if not recs:
+                recs, _ = _records(f, prefix, obj, take, ["Id"])
+        # GraphQL dead, or live but this object returned nothing: classic path.
+        if not recs:
+            recs = _records_via_getitems(f, prefix, obj, take)
             if recs:
-                break
-            if not bad:
-                break
-            cols = [c for c in cols if c not in bad]
-        if not recs:
-            recs, _ = _records(f, prefix, obj, take, ["Id", "Name { value }"])
-        if not recs:
-            recs, _ = _records(f, prefix, obj, take, ["Id"])
+                via = "getItems"
+                used_fallback = True
         if not recs:
             continue
         f.t.save(f"samples-{obj}.json", json.dumps(recs, indent=1))
-        saved[obj] = {"records": len(recs), "fields": len(recs[0]) - 1}
+        entry = {"records": len(recs),
+                 "fields": max(0, len(recs[0]) - 1)}
+        if via:
+            entry["via"] = via
+        saved[obj] = entry
     if saved:
         out.access["samples"] = saved
+        if used_fallback:
+            out.access["samples_fallback"] = "getItems (GraphQL disabled)"
 
 
 def _records(f: Fetcher, prefix: str, obj: str, take: int,
@@ -950,6 +974,73 @@ def _records(f: Fetcher, prefix: str, obj: str, take: int,
         bad |= set(re.findall(r"/node/([A-Za-z][A-Za-z0-9_]*)\)", msg))
         bad |= set(re.findall(r"Field 'value' in type '([A-Za-z][A-Za-z0-9_]*)'", msg))
     return recs, bad
+
+
+def _normalize_getitems_row(row: dict) -> dict:
+    """Shape one classic getItems record like a GraphQL node so the report and
+    raw/samples-*.json look identical regardless of transport: `Id` stays a bare
+    string, every other scalar becomes `{ "value": ... }` (what _scalar unwraps).
+
+    The list provider returns rows in a few shapes: a flat `{field: value}`, or
+    `{"columns": [{"fieldName","value"}...]}`, or already-nested field dicts. We
+    keep only JSON scalars (str/int/float/bool) - no nested objects/arrays, which
+    are references/compounds the GraphQL path also excludes."""
+    out: dict = {}
+    cols = row.get("columns") if isinstance(row, dict) else None
+    if isinstance(cols, list):
+        for c in cols:
+            if not isinstance(c, dict):
+                continue
+            name = c.get("fieldName") or c.get("name")
+            val = c.get("value")
+            if name and isinstance(val, (str, int, float, bool)):
+                out[name] = val if name == "Id" else {"value": val}
+    for k, v in (row.items() if isinstance(row, dict) else []):
+        if k == "columns":
+            continue
+        if isinstance(v, dict) and "value" in v:
+            v = v["value"]
+        if not isinstance(v, (str, int, float, bool)):
+            continue
+        out[k] = v if k == "Id" else {"value": v}
+    return out
+
+
+def _records_via_getitems(f: Fetcher, prefix: str, obj: str,
+                          take: int) -> list[dict]:
+    """A page of records via the classic SelectableListDataProvider - the
+    fallback for GraphQL-disabled prefixes, mirroring the count matrix's
+    getItems fallback. Returns up to `take` normalized rows, or [] if the
+    provider refused or returned none. Read-only; no count query."""
+    params = {"entityNameOrId": obj, "layoutType": "FULL",
+              "pageSize": max(1, take), "currentPage": 1, "useTimeout": False,
+              "getCount": False, "enableRowActions": False}
+    try:
+        resp = f.aura(prefix, _GETITEMS_DESC, params)
+    except (BudgetExceeded, HostNotAllowed):
+        raise
+    except Exception:  # noqa: BLE001
+        return []
+    try:
+        act = (json.loads(getattr(resp, "body", "") or "").get("actions")
+               or [{}])[0]
+    except Exception:  # noqa: BLE001
+        return []
+    if not isinstance(act, dict) or act.get("state") == "ERROR":
+        return []
+    rv = act.get("returnValue")
+    if not isinstance(rv, dict):
+        return []
+    rows = None
+    for key in ("records", "result", "items", "lists"):
+        if isinstance(rv.get(key), list):
+            rows = rv[key]
+            break
+    if not rows:
+        return []
+    norm = [_normalize_getitems_row(r) for r in rows[:take]
+            if isinstance(r, dict)]
+    return [r for r in norm if r]
 
 
 def debug_mode(f: Fetcher, prefix: str, out: PrefixInfo) -> None:

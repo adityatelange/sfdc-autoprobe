@@ -301,7 +301,21 @@ class H(BaseHTTPRequestHandler):
                         "message": "Validation error (FieldUndefined@"
                                    f"[uiapi/query/{obj}])"}]}))
             else:
-                rv = {"records": [{"Id": "001000000000001"}]}
+                # Record-fetch (getCount:false, pageSize:N): return up to N rows
+                # carrying scalar field values, so the getItems sample fallback
+                # has data. Mixes nested {value:} and flat fields + a reference
+                # (dropped by normalization) to exercise the parser.
+                take = params.get("pageSize") or 1
+                try:
+                    take = max(1, min(int(take), 3))
+                except (TypeError, ValueError):
+                    take = 1
+                rv = {"records": [
+                    {"Id": f"{obj[:3]}00000000000{i}",
+                     "Name": {"value": f"{obj}-name-{i}"},
+                     f"{obj}_Field__c": f"flat-{i}",
+                     "OwnerId": {"value": {"nested": "ref"}}}
+                    for i in range(take)]}
             return self._send(200, json.dumps({"actions": [{
                 "id": "1;a", "state": "SUCCESS", "returnValue": rv}]}))
 

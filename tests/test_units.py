@@ -972,6 +972,64 @@ def test_fields_graphql_fallback() -> int:
     return 4
 
 
+def test_sample_records_getitems_fallback() -> int:
+    """GraphQL-disabled prefix: record samples fall back to the classic getItems
+    provider, normalized to the GraphQL node shape, references dropped."""
+    from autoprobe.objects import (_normalize_getitems_row,
+                                   _records_via_getitems, sample_records)
+
+    # normalization: Id stays bare, scalars wrap in {value}, nested refs dropped
+    row = _normalize_getitems_row({
+        "Id": "a01", "Name": {"value": "Acme"}, "Age__c": 7,
+        "OwnerId": {"value": {"ref": "x"}}, "Links__r": ["a", "b"]})
+    assert row == {"Id": "a01", "Name": {"value": "Acme"},
+                   "Age__c": {"value": 7}}, row
+    # columns[] shape also parses
+    cols = _normalize_getitems_row(
+        {"columns": [{"fieldName": "Email__c", "value": "a@b.com"},
+                     {"fieldName": "Id", "value": "x"}]})
+    assert cols == {"Email__c": {"value": "a@b.com"}, "Id": "x"}, cols
+
+    class Fake:
+        """GraphQL dead; getItems returns rows for the record-fetch call."""
+        def __init__(self) -> None:
+            self.t = self
+            self.saved: dict = {}
+
+        def gql(self, prefix, query, **kw):
+            return {}
+
+        def gql_live(self, prefix):
+            return False
+
+        def aura(self, prefix, descriptor, params, **kw):
+            assert "SelectableListDataProvider" in descriptor
+            assert params.get("getCount") is False, params
+            take = params.get("pageSize", 1)
+            rv = {"records": [
+                {"Id": f"a0{i}", "Name": {"value": f"n{i}"},
+                 "OwnerId": {"value": {"ref": 1}}} for i in range(take)]}
+            return Resp(200, {}, _aura_act("SUCCESS", rv), "u")
+
+        def save(self, name, body):
+            self.saved[name] = body
+
+    f = Fake()
+    # direct helper
+    recs = _records_via_getitems(f, "/p", "Acct__c", 2)
+    assert len(recs) == 2 and recs[0]["Id"] == "a00"
+    assert "OwnerId" not in recs[0], "reference should be dropped"
+
+    # full sample_records wiring
+    out = PrefixInfo(host="h", prefix="/p")
+    out.objects["Acct__c"] = Verdict("Acct__c", "n", count=5)
+    sample_records(f, "/p", out, n=3, max_objects=5)
+    assert "samples-Acct__c.json" in f.saved, f.saved
+    assert out.access["samples"]["Acct__c"]["via"] == "getItems"
+    assert out.access.get("samples_fallback", "").startswith("getItems")
+    return 6
+
+
 def test_run_roundtrip() -> int:
     """Run.from_dict(to_dict()) reconstructs the model so derived writers can run
     off a loaded run.json - the single-source-of-truth guarantee."""
@@ -1340,7 +1398,8 @@ def main() -> int:
                test_unsupported_layers, test_oracle_finding,               test_cli_bounds, test_verdict_typing,
                test_count_via_getitems, test_counts_getitems_fallback,
                test_soap_api, test_fields_graphql_extractor,
-               test_fields_graphql_fallback, test_run_roundtrip,
+               test_fields_graphql_fallback,
+               test_sample_records_getitems_fallback, test_run_roundtrip,
                test_report_samples_masked, test_budgetless_transport,
                test_default_scope_seed_host, test_scope_text_and_wildcards,
                test_denial_marker, test_error_attribution,

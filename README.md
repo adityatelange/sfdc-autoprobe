@@ -127,7 +127,7 @@ silent `methods=0`. `--probe-read` on a VF/other prefix records `probe_skipped`.
 | `EntityDefinition` | API names | names |
 | field describe | field metadata | names |
 | file layer | `ContentVersion(first:5)` metadata | id/name/size |
-| record samples | `{object}(first:5)` with **all safe scalar fields** | ≤5 per object |
+| record samples | `{object}(first:5)` safe scalar fields, or classic `getItems` records where GraphQL is off (tagged `via getItems`) | ≤5 per object |
 | file body | `VersionData` or servlet fallback for the **smallest 5**, each ≤1 MB | ≤5 bodies |
 | `Attachment`/`Document` | metadata + servlet body fallback, ≤5 each | ≤5 bodies each |
 | model layer | `Network`, `ProcessDefinition`, `RecordType` developer names, `BusinessHours`, `AppMenuItem`, `Profile`, guest `User` | names, ids, totals |
@@ -356,7 +356,10 @@ Done (already shipped in this release): model layer
   cell is transient **and** `gql_live(prefix)` is false, so GraphQL-healthy
   sites never pay for it. Fallback counts are tagged `via getItems` and mapped
   through `classify_cell`, keeping the same typed verdicts (the returned page
-  stands in for `edges` to prove readability).
+  stands in for `edges` to prove readability). The same inversion backs the
+  field describe (GraphQL `objectInfos` when Aura `getObjectInfo` is refused)
+  and record samples (classic `getItems` records when GraphQL is off) - all
+  three keep GraphQL primary and fall back only on the dead transport.
 - The SOAP probe never treats reachability as exposure: without `--sid` it
   records `reachable (auth required)`; only a `--sid` `getUserInfo` that
   returns `getUserInfoResponse` raises `session_valid`. An HTML/404 (no SOAP
@@ -389,7 +392,7 @@ Done (already shipped in this release): model layer
 Both suites pass offline against the local mock:
 
 ```
-uv run python tests/test_units.py   -> 229 checks PASS
+uv run python tests/test_units.py   -> 235 checks PASS
 uv run python tests/test_smoke.py   -> 66 checks PASS
 ```
 
@@ -407,7 +410,7 @@ uv run python tests/test_smoke.py   -> 66 checks PASS
 
 ```bash
 uv run python tests/test_smoke.py      # 66 checks, local mock, no external traffic
-uv run python tests/test_units.py      # 229 checks, no network (incl. typed verdicts,
+uv run python tests/test_units.py      # 235 checks, no network (incl. typed verdicts,
                                        #  the denial-marker classifier and the
                                        #  login-gate promoted probe)
 ```
@@ -434,7 +437,7 @@ autoprobe/                       this package
 └── tests/
     ├── mock_server.py           local Experience Cloud mock
     ├── test_smoke.py            66 end-to-end checks, no external traffic
-    └── test_units.py            229 unit checks, no network
+    └── test_units.py            235 unit checks, no network
 ```
 
 Every run writes to `<--out>_<epoch>` (default `run-<host>_<epoch>`), e.g.
