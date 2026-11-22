@@ -1053,6 +1053,91 @@ def test_sample_records_getitems_fallback() -> int:
     return 9
 
 
+def test_dump_all_pages_all_rows() -> int:
+    """--dump-all without --samples pages through every readable row: getItems
+    honors currentPage and stops on the first short page; n=None means no row
+    cap (the old n<=0 disable semantics still apply)."""
+    from autoprobe.objects import sample_records
+
+    class Fake:
+        """getItems serves `total` rows across pages of `page_size`."""
+        def __init__(self, total: int, page_size: int) -> None:
+            self.t = self
+            self.saved: dict = {}
+            self.calls: list = []
+            self.total = total
+            self.page_size = page_size
+
+        def gql(self, prefix, query, **kw):
+            return {}
+
+        def gql_live(self, prefix):
+            return False
+
+        def aura(self, prefix, descriptor, params, **kw):
+            self.calls.append(params)
+            size = min(int(params.get("pageSize") or 1), self.page_size)
+            cur = int(params.get("currentPage") or 1)
+            start = (cur - 1) * self.page_size
+            rv = {"result": [
+                {"record": {"Id": f"a0{i:02d}", "Name": f"n{i}"}}
+                for i in range(start, min(start + size, self.total))]}
+            return Resp(200, {}, _aura_act("SUCCESS", rv), "u")
+
+        def save(self, name, body):
+            self.saved[name] = body
+
+    # 7 rows, page size 2 → 4 requests (2+2+2+1), all rows saved
+    f = Fake(7, 2)
+    out = PrefixInfo(host="h", prefix="/p")
+    out.objects["Acct__c"] = Verdict("Acct__c", "n", count=7)
+    sample_records(f, "/p", out, n=None, max_objects=None)
+    rows = json.loads(f.saved["samples-Acct__c.json"])
+    assert len(rows) == 7, len(rows)
+    assert [r["Id"] for r in rows] == [f"a0{i:02d}" for i in range(7)]
+    assert [c["currentPage"] for c in f.calls] == [1, 2, 3, 4], f.calls
+    assert out.access["samples"]["Acct__c"]["records"] == 7
+
+    # big page size, one short final page terminates the loop
+    f2 = Fake(7, 200)
+    out2 = PrefixInfo(host="h", prefix="/p")
+    out2.objects["Acct__c"] = Verdict("Acct__c", "n", count=7)
+    sample_records(f2, "/p", out2, n=None, max_objects=None)
+    assert len(json.loads(f2.saved["samples-Acct__c.json"])) == 7
+    assert len(f2.calls) == 1, f2.calls
+
+    # provider ignoring currentPage (same page forever) must not loop: the
+    # repeated first row breaks the loop after one duplicate check
+    class Stuck(Fake):
+        def aura(self, prefix, descriptor, params, **kw):
+            self.calls.append(params)
+            rv = {"result": [{"record": {"Id": "a00", "Name": "n0"}}
+                             for _ in range(2)]}
+            return Resp(200, {}, _aura_act("SUCCESS", rv), "u")
+
+    fs = Stuck(99, 2)
+    outs = PrefixInfo(host="h", prefix="/p")
+    outs.objects["Acct__c"] = Verdict("Acct__c", "n", count=99)
+    sample_records(fs, "/p", outs, n=None, max_objects=None)
+    assert len(fs.calls) <= 3, fs.calls       # first page + one duplicate probe
+    assert len(json.loads(fs.saved["samples-Acct__c.json"])) == 2
+
+    # explicit --samples still caps rows under --dump-all semantics
+    f4 = Fake(7, 2)
+    out4 = PrefixInfo(host="h", prefix="/p")
+    out4.objects["Acct__c"] = Verdict("Acct__c", "n", count=7)
+    sample_records(f4, "/p", out4, n=3, max_objects=None)
+    assert len(json.loads(f4.saved["samples-Acct__c.json"])) == 3
+
+    # n=0 keeps its disable semantics
+    f5 = Fake(7, 2)
+    out5 = PrefixInfo(host="h", prefix="/p")
+    out5.objects["Acct__c"] = Verdict("Acct__c", "n", count=7)
+    sample_records(f5, "/p", out5, n=0, max_objects=None)
+    assert "samples" not in out5.access and not f5.saved
+    return 8
+
+
 def test_run_roundtrip() -> int:
     """Run.from_dict(to_dict()) reconstructs the model so derived writers can run
     off a loaded run.json - the single-source-of-truth guarantee."""
@@ -1422,7 +1507,8 @@ def main() -> int:
                test_count_via_getitems, test_counts_getitems_fallback,
                test_soap_api, test_fields_graphql_extractor,
                test_fields_graphql_fallback,
-               test_sample_records_getitems_fallback, test_run_roundtrip,
+               test_sample_records_getitems_fallback, test_dump_all_pages_all_rows,
+               test_run_roundtrip,
                test_report_samples_masked, test_budgetless_transport,
                test_default_scope_seed_host, test_scope_text_and_wildcards,
                test_denial_marker, test_error_attribution,

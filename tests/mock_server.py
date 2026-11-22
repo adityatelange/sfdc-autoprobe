@@ -301,19 +301,18 @@ class H(BaseHTTPRequestHandler):
                         "message": "Validation error (FieldUndefined@"
                                    f"[uiapi/query/{obj}])"}]}))
             else:
-                # Record-fetch (getCount:false, pageSize:N): return up to N rows
-                # carrying scalar field values, so the getItems sample fallback
-                # has data. Mixes nested {value:} and flat fields + a reference
-                # (dropped by normalization) to exercise the parser.
-                take = params.get("pageSize") or 1
+                # Record-fetch (getCount:false, pageSize:N): pages through a
+                # synthetic 7-row set, honoring currentPage - so pagination
+                # (dump-all's all-rows loop) is exercised against the mock.
+                # Fields nested under `record` (the live provider shape),
+                # references as nested dicts (dropped by normalization).
                 try:
-                    take = max(1, min(int(take), 3))
+                    take = max(1, min(int(params.get("pageSize") or 1), 200))
                 except (TypeError, ValueError):
                     take = 1
+                cur = int(params.get("currentPage") or 1)
+                start = (cur - 1) * take
                 rv = {"result": [
-                    # Live SelectableListDataProvider shape: fields nested under
-                    # `record`, references as nested dicts (dropped by
-                    # normalization). Exercises the record-wrapper unwrap.
                     {"record": {
                         "Id": f"{obj[:3]}00000000000{i}",
                         "Name": f"{obj}-name-{i}",
@@ -322,7 +321,7 @@ class H(BaseHTTPRequestHandler):
                                     "Name": "Site Guest User",
                                     "sobjectType": "Name"},
                         "sobjectType": obj}}
-                    for i in range(take)]}
+                    for i in range(start, min(start + take, 7))]}
             return self._send(200, json.dumps({"actions": [{
                 "id": "1;a", "state": "SUCCESS", "returnValue": rv}]}))
 

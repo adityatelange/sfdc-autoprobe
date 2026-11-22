@@ -196,6 +196,11 @@ _GETITEMS_DESC = (
     "selectableListDataProvider.SelectableListDataProviderController/"
     "ACTION$getItems")
 
+# Page size for record reads (GraphQL first:/getItems pageSize) when dumping
+# without a per-object row cap. Both APIs accept 200; servers may clamp lower,
+# in which case paging just takes more requests.
+_PAGE = 200
+
 
 def _getitems_params(obj: str) -> dict:
     return {"entityNameOrId": obj, "layoutType": "COMPACT", "pageSize": 1,
@@ -900,17 +905,20 @@ def _save_one_body(f: Fetcher, prefix: str, out: PrefixInfo,
 
 
 def sample_records(f: Fetcher, prefix: str, out: PrefixInfo,
-                   n: int = 5, max_objects: int | None = 10,
+                   n: int | None = 5, max_objects: int | None = 10,
                    include_files: bool = False) -> None:
-    """Save up to `n` records per accessible object as evidence.
+    """Save readable records per accessible object as evidence.
 
-    `max_objects` caps how many readable objects are sampled; `None` means no
-    cap (the `--dump-all` path - every readable object). File objects are
-    excluded by default (the file layer handles their bodies); `include_files`
-    lifts that so a full dump also samples them as records. Even then only safe
-    scalar fields are read - `describe()`/SKIP_FIELDS keep VersionData and other
-    body blobs out, so this never pulls file contents here."""
-    if n <= 0:
+    `n` caps rows per object (`--samples`); `None` = every row, paged through
+    (the `--dump-all` default when `--samples` is not given). `n <= 0` disables
+    sampling. `max_objects` caps how many readable objects are sampled; `None`
+    means no cap (the `--dump-all` path - every readable object). File objects
+    are excluded by default (the file layer handles their bodies);
+    `include_files` lifts that so a full dump also samples them as records.
+    Even then only safe scalar fields are read - `describe()`/SKIP_FIELDS keep
+    VersionData and other body blobs out, so this never pulls file contents
+    here."""
+    if n is not None and n <= 0:
         return
     skip = ("__History", "__Share", "__ChangeEvent", "__Feed")
     file_objs = () if include_files else ("ContentDocument", "ContentVersion",
@@ -933,26 +941,28 @@ def sample_records(f: Fetcher, prefix: str, out: PrefixInfo,
     saved = {}
     used_fallback = False
     for obj in targets:
-        take = min(n, out.objects[obj].count or n)
+        count = out.objects[obj].count or 0
+        want = None if n is None else min(n, count or n)
         via = ""
         recs: list = []
         if not gql_dead:
             cols = list(describe(f, prefix, out, obj))
             for _ in range(10):
-                recs, bad = _records(f, prefix, obj, take,
-                                     ["Id"] + [f"{c} {{ value }}" for c in cols])
+                recs, bad = _records_all(f, prefix, obj, want, cols)
                 if recs:
                     break
                 if not bad:
                     break
                 cols = [c for c in cols if c not in bad]
             if not recs:
-                recs, _ = _records(f, prefix, obj, take, ["Id", "Name { value }"])
+                recs, _ = _records_all(f, prefix, obj, want,
+                                       ["Id", "Name { value }"])
             if not recs:
-                recs, _ = _records(f, prefix, obj, take, ["Id"])
+                recs, _ = _records_all(f, prefix, obj, want, ["Id"])
         # GraphQL dead, or live but this object returned nothing: classic path.
         if not recs:
-            recs = _records_via_getitems(f, prefix, obj, take)
+            recs = _records_via_getitems(f, prefix, obj, want,
+                                         total=count or None)
             if recs:
                 via = "getItems"
                 used_fallback = True
@@ -970,21 +980,114 @@ def sample_records(f: Fetcher, prefix: str, out: PrefixInfo,
             out.access["samples_fallback"] = "getItems (GraphQL disabled)"
 
 
-def _records(f: Fetcher, prefix: str, obj: str, take: int,
-             cols: list[str]) -> tuple[list, set[str]]:
-    sel = " ".join(cols)
-    value = f.gql(prefix, "query q { uiapi { query { %s(first:%d) { edges { "
-                          "node { %s } } } } } }" % (obj, take, sel))
-    data = (value or {}).get("data") or {}
-    qblock = (data.get("uiapi") or {}).get("query") or {}
-    node = qblock.get(obj) or {}
-    recs = [e.get("node") for e in (node.get("edges") or [])]
+def _records_all(f: Fetcher, prefix: str, obj: str, want: int | None,
+                 cols: list[str]) -> tuple[list, set[str]]:
+    """All guest-readable rows (up to `want`, None = uncapped) via the uiapi
+    GraphQL connection, paged with the `after` cursor. A prefix whose schema
+    refuses `pageInfo` falls back to a single `first:200` page, same as the
+    old one-shot read. Returns (rows, bad-cols) - `bad` feeds the caller's
+    column-stripping retry, exactly like the old single-page read."""
     bad: set[str] = set()
-    for e in (value or {}).get("errors") or []:
-        msg = str(e.get("message", ""))
-        bad |= set(re.findall(r"/node/([A-Za-z][A-Za-z0-9_]*)\)", msg))
-        bad |= set(re.findall(r"Field 'value' in type '([A-Za-z][A-Za-z0-9_]*)'", msg))
-    return recs, bad
+    sel = " ".join(cols)
+
+    def query(take: int, after: str, with_page: bool) -> tuple[list, dict, list]:
+        q = ("query q { uiapi { query { %s(first:%d%s) { edges { node { %s } } "
+             "%s} } } }" % (obj, take,
+                            f', after: "{after}"' if after else "",
+                            sel,
+                            "pageInfo { endCursor hasNext } " if with_page
+                            else ""))
+        value = f.gql(prefix, q)
+        data = (value or {}).get("data") or {}
+        qblock = (data.get("uiapi") or {}).get("query") or {}
+        node = qblock.get(obj) or {}
+        page = [e.get("node") for e in (node.get("edges") or [])]
+        errs = (value or {}).get("errors") or []
+        for e in errs:
+            msg = str(e.get("message", ""))
+            bad |= set(re.findall(r"/node/([A-Za-z][A-Za-z0-9_]*)\)", msg))
+            bad |= set(re.findall(
+                r"Field 'value' in type '([A-Za-z][A-Za-z0-9_]*)'", msg))
+        return page, node, errs
+
+    take = _PAGE if want is None else max(1, min(_PAGE, want))
+    page, node, errs = query(take, "", True)
+    if not page and any("pageInfo" in str(e.get("message", "")) for e in errs):
+        # Schema predates pageInfo: single page, no cursor, capped at _PAGE.
+        page, node, errs = query(take, "", False)
+    recs: list = list(page)
+    info = node.get("pageInfo") or {}
+    nxt = info.get("endCursor")
+    while (nxt and info.get("hasNext") and page
+           and (want is None or len(recs) < want)):
+        take = _PAGE if want is None else max(1, min(_PAGE, want - len(recs)))
+        page, node, _ = query(take, nxt, True)
+        if not page:
+            break
+        recs.extend(page)
+        info = node.get("pageInfo") or {}
+        nxt = info.get("endCursor")
+    return (recs[:want] if want is not None else recs), bad
+
+
+def _records_via_getitems(f: Fetcher, prefix: str, obj: str,
+                          take: int | None, total: int | None = None
+                          ) -> list[dict]:
+    """Classic SelectableListDataProvider records - the fallback for
+    GraphQL-disabled prefixes, mirroring the count matrix's getItems fallback.
+    `take` caps rows; None pages through every row with `currentPage` (page
+    size 200). Paging stops on: `total` rows reached (the count matrix's
+    number - servers may clamp pageSize below the request, so short pages are
+    not proof of the end), an empty page, a repeated first row (provider
+    ignoring currentPage), or the 500-page guard. Returns normalized rows or
+    [] if the provider refused or returned none. Read-only; no count query."""
+    page_size = _PAGE if (take is None or take > _PAGE) else max(1, take)
+    rows: list = []
+    seen_first: set[str] = set()
+    for current in range(1, 501):        # hard page guard; budget also bounds
+        params = {"entityNameOrId": obj, "layoutType": "FULL",
+                  "pageSize": page_size, "currentPage": current,
+                  "useTimeout": False, "getCount": False,
+                  "enableRowActions": False}
+        try:
+            resp = f.aura(prefix, _GETITEMS_DESC, params)
+        except (BudgetExceeded, HostNotAllowed):
+            raise
+        except Exception:  # noqa: BLE001
+            return []
+        try:
+            act = (json.loads(getattr(resp, "body", "") or "").get("actions")
+                   or [{}])[0]
+        except Exception:  # noqa: BLE001
+            return []
+        if not isinstance(act, dict) or act.get("state") == "ERROR":
+            return []
+        rv = act.get("returnValue")
+        if not isinstance(rv, dict):
+            return []
+        page = None
+        for key in ("records", "result", "items", "lists"):
+            if isinstance(rv.get(key), list):
+                page = rv[key]
+                break
+        if not page:
+            break
+        # currentPage ignored by the provider → same page forever: stop.
+        marker = json.dumps(page[0], sort_keys=True)[:300]
+        if marker in seen_first:
+            break
+        seen_first.add(marker)
+        rows.extend(r for r in page if isinstance(r, dict))
+        if take is not None and len(rows) >= take:
+            break
+        if total is not None and len(rows) >= total:
+            break
+    if not rows:
+        return []
+    norm = [_normalize_getitems_row(r) for r in
+            (rows[:take] if take is not None else rows)
+            if isinstance(r, dict)]
+    return [r for r in norm if r]
 
 
 def _normalize_getitems_row(row: dict) -> dict:
@@ -1025,43 +1128,6 @@ def _normalize_getitems_row(row: dict) -> dict:
             continue
         out[k] = v if k == "Id" else {"value": v}
     return out
-
-
-def _records_via_getitems(f: Fetcher, prefix: str, obj: str,
-                          take: int) -> list[dict]:
-    """A page of records via the classic SelectableListDataProvider - the
-    fallback for GraphQL-disabled prefixes, mirroring the count matrix's
-    getItems fallback. Returns up to `take` normalized rows, or [] if the
-    provider refused or returned none. Read-only; no count query."""
-    params = {"entityNameOrId": obj, "layoutType": "FULL",
-              "pageSize": max(1, take), "currentPage": 1, "useTimeout": False,
-              "getCount": False, "enableRowActions": False}
-    try:
-        resp = f.aura(prefix, _GETITEMS_DESC, params)
-    except (BudgetExceeded, HostNotAllowed):
-        raise
-    except Exception:  # noqa: BLE001
-        return []
-    try:
-        act = (json.loads(getattr(resp, "body", "") or "").get("actions")
-               or [{}])[0]
-    except Exception:  # noqa: BLE001
-        return []
-    if not isinstance(act, dict) or act.get("state") == "ERROR":
-        return []
-    rv = act.get("returnValue")
-    if not isinstance(rv, dict):
-        return []
-    rows = None
-    for key in ("records", "result", "items", "lists"):
-        if isinstance(rv.get(key), list):
-            rows = rv[key]
-            break
-    if not rows:
-        return []
-    norm = [_normalize_getitems_row(r) for r in rows[:take]
-            if isinstance(r, dict)]
-    return [r for r in norm if r]
 
 
 def debug_mode(f: Fetcher, prefix: str, out: PrefixInfo) -> None:

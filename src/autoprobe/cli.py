@@ -433,12 +433,14 @@ def _run() -> int:
     g = ap.add_argument_group("scope & depth of collection")
     g.add_argument("--max-objects", type=non_negative_int, default=60,
                    metavar="N", help="max objects per prefix (default 60)")
-    g.add_argument("--samples", type=non_negative_int, default=5, metavar="N",
-                   help="records/bodies saved per object (default 5)")
+    g.add_argument("--samples", type=non_negative_int, default=None,
+                   metavar="N",
+                   help="rows saved per object (default 5; with --dump-all "
+                        "and no --samples: every readable row)")
     g.add_argument("--dump-all", action="store_true",
                    help="sample records from EVERY readable object (no 10-object "
-                        "cap), file objects included - a deliberate bulk dump; "
-                        "off by default")
+                        "cap), file objects included, ALL rows unless --samples "
+                        "caps them - a deliberate bulk dump; off by default")
     g.add_argument("--fast", action="store_true",
                    help="preset: no oracle, 3 describes, 20 objects")
     g.add_argument("--counts-only", action="store_true",
@@ -744,7 +746,9 @@ def _run() -> int:
                     phase(prefix, "history + samples")
                     history_samples(fetch, prefix, p)
                     sample_records(
-                        fetch, prefix, p, n=args.samples,
+                        fetch, prefix, p,
+                        n=(args.samples if args.samples is not None
+                           else (None if args.dump_all else 5)),
                         max_objects=(None if args.dump_all else 10),
                         include_files=args.dump_all)
                 if not args.no_fields:
@@ -755,7 +759,8 @@ def _run() -> int:
                     files(fetch, prefix, p, force=args.force_files,
                           body=not args.counts_only,
                           bodies=(0 if args.fast
-                                  else max(0, args.samples)))
+                                  else (args.samples if args.samples is not None
+                                        else 5)))
                 # Metadata layers that run regardless of --no-files:
                 # they read names, never records.
                 if not args.no_model:

@@ -126,7 +126,7 @@ silent `methods=0`. `--probe-read` on a VF/other prefix records `probe_skipped`.
 | `EntityDefinition` | API names | names |
 | field describe | field metadata | names |
 | file layer | `ContentVersion(first:5)` metadata | id/name/size |
-| record samples | `{object}(first:5)` safe scalar fields, or classic `getItems` records where GraphQL is off (tagged `via getItems`) | ≤5 per object |
+| record samples | `{object}(first:5)` safe scalar fields, or classic `getItems` records where GraphQL is off (tagged `via getItems`) | ≤5 per object, or all rows under `--dump-all` |
 | file body | `VersionData` or servlet fallback for the **smallest 5**, each ≤1 MB | ≤5 bodies |
 | `Attachment`/`Document` | metadata + servlet body fallback, ≤5 each | ≤5 bodies each |
 | model layer | `Network`, `ProcessDefinition`, `RecordType` developer names, `BusinessHours`, `AppMenuItem`, `Profile`, guest `User` | names, ids, totals |
@@ -142,9 +142,12 @@ Url) - references, compounds and base64 fields are excluded, and any field the
 API rejects is dropped and the query retried. Defaults: **5 records per accessible object**,
 **the first 10 readable objects** (file objects excluded - the file layer handles those),
 and **5 file bodies per site** (each ≤1 MB), plus 9 history rows maximum.
-`--samples N` changes the per-object count. `--dump-all` is the deliberate
+`--samples N` changes the per-object row count. `--dump-all` is the deliberate
 opt-in exception to the no-bulk-dump default: it samples **every** readable
-object with no 10-object cap and includes the file objects. Even then only safe
+object with no 10-object cap, includes the file objects, and pages through
+**all readable rows** per object (page size 200, cursor pagination on GraphQL,
+`currentPage` paging on getItems) - pass an explicit `--samples N` to keep a
+row cap. Even then only safe
 scalar fields are read (`VersionData`/body blobs stay out); it is off by default
 and the run records which objects were sampled via `samples_fallback`/`via`.
 
@@ -223,8 +226,8 @@ A saved `auraCmpDef` bundle works the same way with `--bundles capture.js`.
 | `--no-model` | skip the model layer reads |
 | `--no-fields`, `--no-files`, `--no-oracle` | skip layers |
 | `--force-files` | query `ContentVersion`/`VersionData` even at count 0 |
-| `--samples N` | records/bodies saved per accessible object (default 5) |
-| `--dump-all` | sample records from **every** readable object (no 10-object cap), file objects included - a deliberate bulk dump, off by default |
+| `--samples N` | rows saved per accessible object (default 5; file bodies default 5 too) |
+| `--dump-all` | sample records from **every** readable object (no 10-object cap), file objects included, **all rows** unless `--samples` caps them - a deliberate bulk dump, off by default |
 | `--counts-only` | no record data: no history rows, no file body |
 | `--defs FILE` | auraCmpDef ids (one per line) |
 | `--defs-from FILE` | harvest `_def` ids from a HAR / HTML / JS |
