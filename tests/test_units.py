@@ -433,11 +433,30 @@ def test_login_gate() -> int:
     return 2
 
 
-def test_salesforce_host_not_non_sf() -> int:
-    """A known Salesforce domain with a blank/markerless home page is recorded
-    as denied, never non_sf, so it is not silently dropped. A truly unrelated
-    host with the same page stays non_sf."""
-    from autoprobe.classify import is_salesforce_host
+def test_salesforce_signal_detection() -> int:
+    """A response that fingerprints as Salesforce by its HEADERS (X-SFDC-*,
+    sfdc edge server, SF cookies/CSP, or a redirect to a Salesforce host) is
+    recorded as denied, never non_sf - even with a blank body and no SF markers
+    and regardless of the host domain. The detection keys off observed signals,
+    not a hardcoded domain list. (Models the real *.lightning.force.com case:
+    status 200, Lightning JS shell, X-SFDC-Request-Id + Server: sfdcedge.)"""
+    from autoprobe.classify import salesforce_signal
+
+    # unit: each real signal is recognised; a plain response is not
+    assert salesforce_signal(Resp(200, {"X-SFDC-Request-Id": "abc"}, "", "u"))
+    assert salesforce_signal(Resp(200, {"Server": "sfdcedge"}, "", "u"))
+    assert salesforce_signal(Resp(200, {"Set-Cookie": "BrowserId=x"}, "", "u"))
+    assert salesforce_signal(
+        Resp(200, {"Content-Security-Policy": "script-src *.salesforce.com"},
+             "", "u"))
+    assert salesforce_signal(      # redirect landed on a Salesforce host
+        Resp(200, {}, "", "https://x.my.salesforce.com/"))
+    assert not salesforce_signal(Resp(200, {"Server": "nginx"}, "", "u"))
+
+    # integration: the real shape - SF headers, markerless body - on a host
+    # whose NAME is not force.com, to prove the domain is irrelevant now.
+    sf_headers = {"Server": "sfdcedge", "X-SFDC-Request-Id": "6bcd",
+                  "Set-Cookie": "BrowserId=redacted"}
 
     class Fake:
         class T:
@@ -446,35 +465,28 @@ def test_salesforce_host_not_non_sf() -> int:
             def get(self, *a, **k):
                 return Resp(200, {}, "", "u")
         t = T()
-
+        def __init__(self, headers):
+            self._h = headers
         def url(self, path: str) -> str:
             return "http://example.test" + path
-
         def page(self, prefix: str):
-            # 200, no community/Aura/LWR/VF markers at all
-            return Resp(200, {}, "<html><body>hi</body></html>", "u")
-
+            return Resp(200, self._h, "<html><body>hi</body></html>", "u")
         def get(self, *a, **k):
             return Resp(200, {}, "", "u")
-
         def config(self, prefix: str):
             raise AssertionError("config must not run without --probe-denied")
 
-    # Salesforce host → denied (not non_sf), and no Aura probe without opt-in
-    out = PrefixInfo(host="x.lightning.force.com", prefix="/")
-    classify(Fake(), "x.lightning.force.com", "/", out)  # type: ignore[arg-type]
+    out = PrefixInfo(host="vanity.example.net", prefix="/")
+    classify(Fake(sf_headers), "vanity.example.net", "/", out)  # type: ignore[arg-type]
     assert out.tech == "denied", out.tech
-    assert "sf_host" in out.access, out.access
+    assert "sf_signal" in out.access, out.access
 
-    # Non-SF host with the identical page → non_sf
+    # a genuinely non-SF response (no SF headers) stays non_sf
     out2 = PrefixInfo(host="plain.example.com", prefix="/")
-    classify(Fake(), "plain.example.com", "/", out2)  # type: ignore[arg-type]
+    classify(Fake({"Server": "nginx"}), "plain.example.com", "/",  # type: ignore[arg-type]
+             out2)
     assert out2.tech == "non_sf", out2.tech
-
-    # detector sanity
-    assert is_salesforce_host("a.my.salesforce.com")
-    assert not is_salesforce_host("a.example.com")
-    return 4
+    return 8
 
 
 def test_debug_mode() -> int:
@@ -930,7 +942,7 @@ def main() -> int:
                test_site_map_sources, test_auth_wiring,
                test_access_paths_extras, test_document_download_fallback,
                test_site_root_and_context, test_cookie_jar, test_login_gate,
-               test_salesforce_host_not_non_sf,
+               test_salesforce_signal_detection,
                test_debug_mode, test_set_debug_mode, test_debug_finding,
                test_probe_denied,
                test_concurrent_budget_gate, test_fetcher_clone_isolation,

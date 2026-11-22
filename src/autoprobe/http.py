@@ -196,7 +196,11 @@ class Transport:
                 raw = r.read(8_000_000)
                 self._store_cookies(r.headers)
                 body = raw.decode("utf-8", errors="replace")
-                resp = Resp(r.status, dict(r.headers), body, url)
+                # r.url is the FINAL url after any redirects urllib followed;
+                # keep it (not the request url) so callers can see a redirect
+                # to e.g. a Salesforce login/app without re-deriving it.
+                final = getattr(r, "url", None) or url
+                resp = Resp(r.status, dict(r.headers), body, final)
         except urllib.error.HTTPError as exc:
             raw = exc.read(8_000_000)
             self._store_cookies(exc.headers)

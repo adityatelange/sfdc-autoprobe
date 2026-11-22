@@ -12,25 +12,43 @@ LWR_BRIDGE = "/webruntime/api/apex/execute"
 LWR_DATA = "/webruntime/api/data/v64.0/"
 FALLBACK_AURA = "/aura"
 
-# Host suffixes that are unambiguously Salesforce-owned. A host ending in one
-# of these IS Salesforce regardless of what its home page renders, so it must
-# never be written off as non_sf (e.g. *.lightning.force.com shells, org
-# domains, or community sites that redirect to a login without the usual
-# community markers). Covers force.com and its lightning./my. subdomains,
-# salesforce.com, the *-sites and my.site.com community domains, Visualforce,
-# and Salesforce-hosted content domains.
-SF_HOST_SUFFIXES = (
-    ".force.com", ".salesforce.com", ".salesforce-sites.com",
-    ".site.com", ".siteforce.com", ".visualforce.com",
-    ".force-user-content.com", ".documentforce.com",
-    ".salesforce-experience.com", ".sfcrmproducts.com",
-)
+def salesforce_signal(resp) -> str:
+    """Behavioural Salesforce fingerprint from a response's own headers - no
+    hardcoded end-domains. Every Salesforce response carries these regardless
+    of the host domain or whether the page body renders any markers:
 
+      Server: sfdcedge / sfdc...        (edge/app servers)
+      X-SFDC-Request-Id, x-sfdc-*       (SFDC request tracing)
+      Set-Cookie: BrowserId, LSKey-c$   (Salesforce session cookies)
+      CSP referencing *.salesforce.com / *.force.com
 
-def is_salesforce_host(host: str) -> bool:
-    """True when the host is on a known Salesforce-owned domain."""
-    h = (host or "").split(":", 1)[0].strip().lower().rstrip(".")
-    return any(h == s.lstrip(".") or h.endswith(s) for s in SF_HOST_SUFFIXES)
+    Returns the matched signal (for the access map), or "" if none match.
+    """
+    headers = getattr(resp, "headers", {}) or {}
+    hl = {str(k).lower(): str(v) for k, v in headers.items()}
+    # 1. Any X-SFDC-* header, or a sfdc* Server banner - the strongest tell.
+    for k, v in hl.items():
+        if k.startswith("x-sfdc") or k == "x-sfdc-request-id":
+            return f"header {k}"
+    server = hl.get("server", "").lower()
+    if "sfdc" in server or "salesforce" in server:
+        return f"server {server}"
+    # 2. Salesforce session cookies (names only; values never inspected).
+    cookies = hl.get("set-cookie", "")
+    for marker in ("BrowserId", "LSKey-c$", "CookieConsentPolicy", "sfdc"):
+        if marker.lower() in cookies.lower():
+            return f"cookie {marker}"
+    # 3. CSP that whitelists Salesforce hosts.
+    csp = (hl.get("content-security-policy", "")
+           + " " + hl.get("content-security-policy-report-only", "")).lower()
+    if "salesforce.com" in csp or ".force.com" in csp:
+        return "csp salesforce"
+    # 4. A redirect that landed on a Salesforce host (final url != requested).
+    final = (getattr(resp, "url", "") or "").lower()
+    if any(s in final for s in (".salesforce.com", ".force.com",
+                                ".my.site.com", "salesforce-sites.com")):
+        return "redirect to salesforce host"
+    return ""
 
 
 def _try_aura_promotion(f: Fetcher, prefix: str, out: PrefixInfo,
@@ -167,17 +185,18 @@ def classify(f: Fetcher, host: str, prefix: str, out: PrefixInfo, *,
         out.tech = "denied"
     elif home.status == 404:
         out.tech = "dead"
-    elif is_salesforce_host(host):
-        # Known Salesforce domain that showed no community/Aura/LWR/VF surface
-        # (typically a Lightning/org domain or a gate that redirected us to a
-        # login without the usual markers). It is Salesforce, just not an open
-        # community - record it as denied, never non_sf, so it isn't silently
-        # dropped.
+    elif (sig := salesforce_signal(home)):
+        # The response fingerprints as Salesforce (X-SFDC-* headers, sfdc edge
+        # server, Salesforce cookies/CSP, or a redirect to a Salesforce host)
+        # even though no community/Aura/LWR/VF surface rendered - typically a
+        # Lightning/org domain or a gate that redirected us to a login. It is
+        # Salesforce, just not an open community: record it as denied, never
+        # non_sf, so it isn't silently dropped. No hardcoded domain list.
         out.tech = "denied"
-        out.access["sf_host"] = "salesforce domain; no open community surface"
+        out.access["sf_signal"] = sig
         # Same opt-in probe as the login-gate path: the Aura backend may still
         # answer on a gated SF host.
         if probe_denied:
-            _try_aura_promotion(f, prefix, out, "sf_host_aura")
+            _try_aura_promotion(f, prefix, out, "sf_signal_aura")
     else:
         out.tech = "non_sf"
