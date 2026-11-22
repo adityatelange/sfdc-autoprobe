@@ -368,6 +368,38 @@ def test_document_download_fallback() -> int:
     return 5
 
 
+def test_denied_body_not_unbound() -> int:
+    """A file body that comes back as a refusal is recorded in denied_bodies
+    with its name - and must NOT raise UnboundLocalError (regression: `name`
+    was referenced in the denial branch before it was assigned, aborting the
+    whole objects layer on protected sites)."""
+    class FakeT:
+        def get_bytes(self, url: str, max_bytes: int = 8_000_000):
+            return Resp(200, {}, "", url, raw=b"Access Denied\n")
+        def save_bytes(self, name: str, data: bytes) -> None:
+            raise AssertionError("a denied body must never be saved")
+
+    class Fake:
+        def __init__(self) -> None:
+            self.t = FakeT()
+        def url(self, path: str) -> str:
+            return "http://example.test" + path
+        def gql(self, prefix: str, query: str):
+            return {}            # no VersionData → servlet path → denial
+
+    out = PrefixInfo(host="h", prefix="/p", tech="aura")
+    out.access["document_download_path"] = (
+        "/sfc/servlet.shepherd/version/download/{id}")
+    _save_one_body(Fake(), "/p", out,  # type: ignore[arg-type]
+                   {"Id": "068000000000009",
+                    "PathOnClient": {"value": "secret.pdf"}})
+    denied = out.files.get("denied_bodies") or []
+    assert denied and denied[0]["name"] == "secret.pdf", out.files
+    assert denied[0]["id"] == "068000000000009", out.files
+    assert "bodies_saved" not in out.files, out.files
+    return 3
+
+
 def test_site_root_and_context() -> int:
     """Site roots normalize and Link/HTML context is harvested correctly."""
     assert site_root("") == "/s/"
@@ -941,6 +973,7 @@ def main() -> int:
                test_apex_namespaces, test_probe_namespace, test_data_api,
                test_site_map_sources, test_auth_wiring,
                test_access_paths_extras, test_document_download_fallback,
+               test_denied_body_not_unbound,
                test_site_root_and_context, test_cookie_jar, test_login_gate,
                test_salesforce_signal_detection,
                test_debug_mode, test_set_debug_mode, test_debug_finding,

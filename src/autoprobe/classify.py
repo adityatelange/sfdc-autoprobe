@@ -5,6 +5,7 @@ import json
 import re
 
 from .client import BudgetExceeded, Fetcher, PrefixInfo, short
+from .http import HostNotAllowed
 
 CONFIG_DESC = ("serviceComponent://ui.force.components.controllers.hostConfig."
                "HostConfigController/ACTION$getConfigData")

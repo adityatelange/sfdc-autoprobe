@@ -9,8 +9,14 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from .http import (HostNotAllowed, Transport, BudgetExceeded,
-                   scope_matches)  # re-export
+from .http import Transport
+# Re-exported for classify/apex/objects/cli, which import them `from .client`.
+# Named in __all__ so linters see the re-export as intentional, not dead.
+from .http import BudgetExceeded, HostNotAllowed, scope_matches
+
+__all__ = ["Fetcher", "PrefixInfo", "Run", "Verdict", "MethodInfo",
+           "site_root", "Transport", "BudgetExceeded", "HostNotAllowed",
+           "scope_matches"]
 
 AURA_PATH = "/s/sfsites/aura"
 # Aura endpoint candidates, tried in order until one answers (matches the set
@@ -228,7 +234,7 @@ class Fetcher:
     def harvest_fwuid(self, prefix: str) -> str:
         """Find the real fwuid from the page, Link header or app bundle."""
         pat = re.compile(r'fwuid["\']?\s*[:=]\s*["\']([A-Za-z0-9_-]{15,})')
-        page = self.page(prefix)
+        self.page(prefix)   # side effect: harvests fwuid/app_js into self
         if self.fwuid != "x":
             return self.fwuid
         for path in ([site_root(prefix) + "bootstrap.js"]

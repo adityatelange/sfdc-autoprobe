@@ -3,13 +3,12 @@ from __future__ import annotations
 
 import base64
 import json
-import json
 import re
 import time
 
 from .client import (BudgetExceeded, Fetcher, HostNotAllowed, PrefixInfo,
                      Verdict, short)
-from .classify import CONFIG_DESC, parse_aura
+from .classify import parse_aura
 
 STANDARD_OBJECTS = [
     "Note", "Attachment", "ContentNote", "ContentDocument", "ContentVersion",
@@ -675,6 +674,10 @@ def _save_one_body(f: Fetcher, prefix: str, out: PrefixInfo,
         raw = _download_servlet(f, prefix, out, str(pick.get("Id")),
                                 max_store, "ContentVersion")
         source = "servlet"
+    # Resolve the file name once, before the denial check below also needs it
+    # (it referenced `name` before this assignment → UnboundLocalError whenever
+    # a body came back as a refusal, aborting the whole objects layer).
+    name = ((pick.get("PathOnClient") or {}).get("value"))
     if _is_denial_marker(raw):
         # A refusal, not a file: record it, never save it.
         out.files.setdefault("denied_bodies", []).append(
@@ -683,7 +686,6 @@ def _save_one_body(f: Fetcher, prefix: str, out: PrefixInfo,
              "bytes": len(raw), "source": source})
         return
     kind = _magic(raw)
-    name = ((pick.get("PathOnClient") or {}).get("value"))
     out.files.setdefault("bodies_saved", []).append(
         {"id": pick.get("Id"), "name": name, "bytes": len(raw), "kind": kind,
          "source": source})

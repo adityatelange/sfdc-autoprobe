@@ -42,7 +42,6 @@ from .aura import defs_from_file, harvest_defs, load_lines, parse_bundles
 from .state import DEFAULT_STATE, load as state_load, lookup, record, save as state_save
 from .client import (BudgetExceeded, Fetcher, HostNotAllowed, PrefixInfo, Run,
                      scope_matches)
-from .http import Transport
 from .discovery import bootstrap_routes, from_page, from_sitemaps
 from .outputs import (build_graph, compare, completeness, findings,
                     load_baseline, write_diff, write_html_report,

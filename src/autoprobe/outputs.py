@@ -399,7 +399,7 @@ def _esc(x) -> str:
 
 def _report_html(run: Run, gaps: list[str]) -> str:
     parts: list[str] = []
-    parts.append(f"<h1>sfdc-autoprobe report</h1>")
+    parts.append("<h1>sfdc-autoprobe report</h1>")
     generated = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     parts.append(
         f'<p class="sub">seed <code>{_esc(run.seed)}</code> · '
