@@ -310,11 +310,18 @@ class H(BaseHTTPRequestHandler):
                     take = max(1, min(int(take), 3))
                 except (TypeError, ValueError):
                     take = 1
-                rv = {"records": [
-                    {"Id": f"{obj[:3]}00000000000{i}",
-                     "Name": {"value": f"{obj}-name-{i}"},
-                     f"{obj}_Field__c": f"flat-{i}",
-                     "OwnerId": {"value": {"nested": "ref"}}}
+                rv = {"result": [
+                    # Live SelectableListDataProvider shape: fields nested under
+                    # `record`, references as nested dicts (dropped by
+                    # normalization). Exercises the record-wrapper unwrap.
+                    {"record": {
+                        "Id": f"{obj[:3]}00000000000{i}",
+                        "Name": f"{obj}-name-{i}",
+                        f"{obj}_Field__c": f"flat-{i}",
+                        "OwnerId": {"Id": "005000000000001",
+                                    "Name": "Site Guest User",
+                                    "sobjectType": "Name"},
+                        "sobjectType": obj}}
                     for i in range(take)]}
             return self._send(200, json.dumps({"actions": [{
                 "id": "1;a", "state": "SUCCESS", "returnValue": rv}]}))

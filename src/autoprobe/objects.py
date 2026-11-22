@@ -992,11 +992,21 @@ def _normalize_getitems_row(row: dict) -> dict:
     raw/samples-*.json look identical regardless of transport: `Id` stays a bare
     string, every other scalar becomes `{ "value": ... }` (what _scalar unwraps).
 
-    The list provider returns rows in a few shapes: a flat `{field: value}`, or
-    `{"columns": [{"fieldName","value"}...]}`, or already-nested field dicts. We
+    The list provider returns rows in a few shapes: `{"record": {...}}` (the
+    live SelectableListDataProvider wrapper), a flat `{field: value}`, or
+    `{"columns": [{"fieldName","value"}...]}`. We
     keep only JSON scalars (str/int/float/bool) - no nested objects/arrays, which
     are references/compounds the GraphQL path also excludes."""
     out: dict = {}
+    # Real-world SelectableListDataProvider rows wrap the fields in a `record`
+    # object ({"record": {"Id": ..., "Name": ..., ...}}); unwrap it so the
+    # field scans below see the record's own keys. columns[] and flat shapes
+    # are unchanged.
+    rec = row.get("record") if isinstance(row, dict) else None
+    if isinstance(rec, dict):
+        merged = {k: v for k, v in row.items() if k != "record"}
+        merged.update(rec)
+        row = merged
     cols = row.get("columns") if isinstance(row, dict) else None
     if isinstance(cols, list):
         for c in cols:
