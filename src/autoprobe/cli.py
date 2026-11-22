@@ -4,7 +4,7 @@
 Stdlib only.
 
     uv run sfdc-autoprobe \
-      --seed https://host/prefix --authorized \
+      --seed https://host/prefix \
       [--scope "h1,h2"] [--proxy http://127.0.0.1:8080] --insecure
 
 Read-only by default. Apex methods are never invoked unless `--probe-read`
@@ -404,9 +404,9 @@ def _run() -> int:
         description="Standalone, unauthenticated Salesforce Experience Cloud "
                     "surface mapper. Read-only by default.",
         epilog="examples:\n"
-               "  sfdc-autoprobe --seed https://host/ --authorized --discover\n"
-               "  sfdc-autoprobe --seed https://host/p --authorized --fast\n"
-               "  sfdc-autoprobe --seed https://host/p --authorized "
+               "  sfdc-autoprobe --seed https://host/ --discover\n"
+               "  sfdc-autoprobe --seed https://host/p --fast\n"
+               "  sfdc-autoprobe --seed https://host/p "
                "--probe-read --allow-list reads.txt\n"
                "\noutput: a run-<host>_<epoch>/ dir with report.html, run.json,"
                " matrix.csv, findings.json and more.",
@@ -415,8 +415,6 @@ def _run() -> int:
     g = ap.add_argument_group("target")
     g.add_argument("--seed", required=True, metavar="URL",
                    help="start host/prefix to scan (root is fine)")
-    g.add_argument("--authorized", action="store_true",
-                   help="required: acknowledge you may test this target")
     g.add_argument("--scope", action="append", default=[],
                    metavar="'h1,h2'",
                    help="comma-separated hosts the target may reach; "
@@ -531,11 +529,6 @@ def _run() -> int:
                    help="gate requests without sending them")
 
     args = ap.parse_args()
-
-    if not args.authorized:
-        err_console.print("[red]refusing:[/] pass --authorized to confirm "
-                          "you may test this target")
-        return 2
 
     parsed = urlparse(args.seed)
     seed_host = parsed.netloc or (parsed.hostname or "")
@@ -672,11 +665,11 @@ def _run() -> int:
     use_status = not args.quiet and console.is_terminal
     progress = Progress(
         SpinnerColumn(style="probe"),
-        TextColumn("[progress.description]{task.description}"),
         BarColumn(bar_width=24, style="rule.line", complete_style="good",
                   finished_style="good"),
         TextColumn("[muted]{task.completed}/{task.total}[/]"),
         TimeElapsedColumn(),
+        TextColumn("[progress.description]{task.description}"),
         console=console, transient=True, disable=not use_status)
     task = progress.add_task("starting", total=len(prefixes))
 

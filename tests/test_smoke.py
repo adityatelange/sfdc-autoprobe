@@ -26,7 +26,7 @@ def run_dir(base: Path) -> Path:
 
 
 def run(seed: str, out: Path, *extra: str, no_files: bool = True) -> int:
-    argv = ["sfdc-autoprobe", "--seed", seed, "--authorized",
+    argv = ["sfdc-autoprobe", "--seed", seed,
             "--max-prefixes", "2", "--max-objects", "8", "--budget", "60",
             "--rate", "100", *(["--no-files"] if no_files else []),
             "--out", str(out), *extra]

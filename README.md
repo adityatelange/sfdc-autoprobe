@@ -10,7 +10,7 @@ The baseline run - host root, discover the rest, and probe login-gated
 prefixes whose Aura backend may still answer:
 
 ```bash
-sfdc-autoprobe --seed https://site.com --authorized --discover --probe-denied
+sfdc-autoprobe --seed https://site.com --discover --probe-denied
 ```
 
 `--probe-denied` is what catches the common Experience Cloud failure: the
@@ -27,7 +27,6 @@ The full-featured form, with explicit depth, caps, rate, and output dir:
 
 uv run sfdc-autoprobe \
   --seed https://service.example.com/ \
-  --authorized \
   --discover --depth 3 --max-prefixes 25 --probe-denied \
   --max-objects 40 --budget 900 --rate 5 \
   --insecure \
@@ -54,7 +53,7 @@ Install once instead of `uv run` each time:
 
 ```bash
 uv tool install .
-sfdc-autoprobe --seed https://host/ --authorized --discover --insecure
+sfdc-autoprobe --seed https://host/ --discover --insecure
 ```
 
 ## What it does per prefix
@@ -196,11 +195,11 @@ Capture once (browser → DevTools → Network → save HAR on the page load), t
 
 ```bash
 # one-off: replay the HAR
-sfdc-autoprobe --seed https://host/prefix --authorized --insecure \
+sfdc-autoprobe --seed https://host/prefix --insecure \
   --defs-from capture.har
 
 # or persist it for that site - later runs need no flags
-sfdc-autoprobe --seed https://host/prefix --authorized --insecure \
+sfdc-autoprobe --seed https://host/prefix --insecure \
   --learn "host:/prefix:capture.har" --state ~/.local/state/sfdc-autoprobe/defs.json
 ```
 
@@ -211,7 +210,6 @@ A saved `auraCmpDef` bundle works the same way with `--bundles capture.js`.
 | Flag | Meaning |
 | --- | --- |
 | `--seed URL` | start host/prefix (root is fine) |
-| `--authorized` | **required** acknowledgement that you may test the target |
 | `--scope "h1,h2"` | host entries the target may reach; free-text, comma-separated. `example.com` includes its subdomains, `*.example.com` also works, `=host.example.com` is exact-only. Default: seed host alone. |
 | `--discover` / `--depth N` | sitemap recursion |
 | `--max-prefixes`, `--max-objects` | hard caps |
@@ -275,7 +273,7 @@ counts visible; values behind a toggle), so the report - like `run.json` and
 are **opt-in** (`--graph`); nothing reads them by default. `diff-summary.json` is
 no longer written - its state tally lives in `summary.json["diff"]`.
 
-Exit codes: `0` complete, `2` refused (no `--authorized`, scope mismatch,
+Exit codes: `0` complete, `2` refused (scope mismatch,
 `--probe-read` without allow-list), `3` completeness gap, `1` error.
 
 ## Safety model
@@ -299,7 +297,7 @@ Exit codes: `0` complete, `2` refused (no `--authorized`, scope mismatch,
 The only write is explicit and scoped:
 
 ```bash
-sfdc-autoprobe --seed https://host/prefix --authorized \
+sfdc-autoprobe --seed https://host/prefix \
   --scope "127.0.0.1" --set-debug-mode on
 ```
 
@@ -330,7 +328,7 @@ Done (already shipped in this release): model layer
 | # | Item | Note |
 | --- | --- | --- |
 | 1 | Multi-context `VersionData` retry | on denial, retry the body with the community-app context harvested from the page; the guest context can deny where the community context returns the body |
-| 2 | Scope posturing | `--authorized` stays required; the default scope is now the seed host automatically (no flag needed for a single hostname). `--set-debug-mode` still demands an explicit `--scope` |
+| 2 | Scope posturing | the default scope is the seed host automatically (no flag needed for a single hostname); widening requires an explicit `--scope`. `--set-debug-mode` still demands an explicit `--scope` |
 | 3 | `--bundle-map` | defs per prefix; `--bundles` is seed-only today |
 | 4 | Descriptor re-test on stubborn sites | a site may still refuse `auraCmpDef` for generated `_def` ids; retest it with the new pageLoader path |
 ~~5~~ Aura liveness probe on `denied` prefixes - `--probe-denied` runs one `getConfigData` on a login-gated prefix; a live reply promotes the prefix to a full pass and raises the `LOGIN_GATED_AURA` finding.
