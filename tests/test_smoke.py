@@ -305,6 +305,42 @@ def main() -> int:
             p["key"].endswith("/Beta")
             for p in json.load((out / "summary.json").open())["prefixes"])
 
+        # canonical record: schema_version + folded invocation/time metadata
+        checks["schema version"] = run_main.get("schema_version") == 1
+        checks["command in run.json"] = bool(run_main.get("command"))
+        summ = json.load((out / "summary.json").open())
+        checks["summary command matches"] = (
+            summ.get("command") == run_main.get("command"))
+
+        # graph.* is opt-in: the default run must not write it
+        checks["no graph by default"] = (
+            not (out / "graph.json").exists()
+            and not (out / "graph.dot").exists())
+
+        # report completeness: the new evidence sections render when present.
+        # (access paths + fields are collected even with --no-files/budget caps)
+        checks["report access paths"] = "access paths" in report_main
+        checks["report fields section"] = (
+            "fields exposed" in report_main
+            or "no objects mapped" in report_main)
+        # report stays script-free with the new <details> collapses
+        checks["report still no script"] = "<script" not in report_main
+
+        # second run: --graph writes graph.*; --compare writes diff.csv but NOT
+        # the dropped diff-summary.json (its tally lives in summary.json["diff"])
+        out2 = Path(td) / "run2"
+        run(f"http://127.0.0.1:{port}/Alpha", out2, "--graph",
+            "--compare", str(run_dir(out) / "matrix.csv"),
+            "--max-objects", "30", "--budget", "260")
+        out2 = run_dir(out2)
+        checks["--graph writes graph.json"] = (out2 / "graph.json").exists()
+        checks["--graph writes graph.dot"] = (out2 / "graph.dot").exists()
+        checks["diff.csv written"] = (out2 / "diff.csv").exists()
+        checks["no diff-summary.json"] = not (
+            out2 / "diff-summary.json").exists()
+        summ2 = json.load((out2 / "summary.json").open())
+        checks["diff tally in summary"] = isinstance(summ2.get("diff"), dict)
+
         for name, ok in checks.items():
             print(("PASS " if ok else "FAIL ") + name)
         return 0 if all(checks.values()) else 1

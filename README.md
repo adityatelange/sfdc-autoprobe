@@ -232,24 +232,42 @@ A saved `auraCmpDef` bundle works the same way with `--bundles capture.js`.
 | `--probe-read --allow-list F` | invoke only allow-listed read methods with `{}` (Aura/LWR) |
 | `--set-debug-mode on/off` | **WRITE** one User field; requires `--scope`, off by default |
 | `--compare old/matrix.csv` | remediation diff |
+| `--graph` | also write `graph.json`/`graph.dot` (off by default) |
 | `--dry-run` | gate without sending |
 | `--quiet` | suppress progress; final summary only |
 | `--verbose` | list findings and per-prefix errors |
 
 ## Output (per run)
 
+`run.json` is the **canonical record** (carries `schema_version`, the redacted
+`command`, `started_at`, and every prefix/object/method/access/file/finding).
+Every other default file is a projection of it; `Run.from_dict` reconstructs the
+model so a run can be re-derived from `run.json` alone.
+
 ```
-run.json          full record (maps, counts, access, files, methods, oracle)
-summary.json      counts, gaps, diff
-matrix.csv        site,object,verdict,total_count,edges
-methods.csv       site,class,method,classification,source
+run.json          canonical record (schema_version, command, maps, counts,
+                  access, files, methods, findings, oracle)
+report.html       human report - findings + the full collected evidence:
+                  object matrix, record samples (masked), fields, file
+                  inventory, model layer, access paths, home URLs, methods
+summary.json      counts, command, gaps, diff
+matrix.csv        site,org,object,verdict,total_count,edges,note
+methods.csv       site,tech,class,method,classification,source
 findings.json     rule-based findings
-graph.json/.dot   nodes + edges
 map.md            human-readable tree
-diff.csv          with --compare
-evidence.jsonl    every request: method,url,status,bytes,sha1
-raw/              saved pages, LWR bundles, sampled file
+command.txt       the redacted invocation (written first, crash-safe)
+evidence.jsonl    every request: n,at,method,url,status,bytes,sha1
+raw/              saved pages, LWR bundles, sampled bodies, samples-<obj>.json
+diff.csv          with --compare (state tally is in summary.json["diff"])
+graph.json/.dot   nodes + edges - only with --graph
 ```
+
+`report.html` now carries the **evidence behind each verdict**, not just the
+verdicts: record samples are rendered **masked and collapsed** (field names and
+counts visible; values behind a toggle), so the report - like `run.json` and
+`raw/` - is sensitive and should be handled accordingly. `graph.json`/`graph.dot`
+are **opt-in** (`--graph`); nothing reads them by default. `diff-summary.json` is
+no longer written - its state tally lives in `summary.json["diff"]`.
 
 Exit codes: `0` complete, `2` refused (no `--authorized`, scope mismatch,
 `--probe-read` without allow-list), `3` completeness gap, `1` error.
@@ -371,8 +389,8 @@ Done (already shipped in this release): model layer
 Both suites pass offline against the local mock:
 
 ```
-uv run python tests/test_units.py   -> 217 checks PASS
-uv run python tests/test_smoke.py   -> 54 checks PASS
+uv run python tests/test_units.py   -> 229 checks PASS
+uv run python tests/test_smoke.py   -> 66 checks PASS
 ```
 
 ### Operational cautions
@@ -388,8 +406,8 @@ uv run python tests/test_smoke.py   -> 54 checks PASS
 ## Tests
 
 ```bash
-uv run python tests/test_smoke.py      # 54 checks, local mock, no external traffic
-uv run python tests/test_units.py      # 217 checks, no network (incl. typed verdicts,
+uv run python tests/test_smoke.py      # 66 checks, local mock, no external traffic
+uv run python tests/test_units.py      # 229 checks, no network (incl. typed verdicts,
                                        #  the denial-marker classifier and the
                                        #  login-gate promoted probe)
 ```
@@ -415,12 +433,13 @@ autoprobe/                       this package
 │   └── state.py                 per-site capture registry
 └── tests/
     ├── mock_server.py           local Experience Cloud mock
-    ├── test_smoke.py            54 end-to-end checks, no external traffic
-    └── test_units.py            217 unit checks, no network
+    ├── test_smoke.py            66 end-to-end checks, no external traffic
+    └── test_units.py            229 unit checks, no network
 ```
 
 Every run writes to `<--out>_<epoch>` (default `run-<host>_<epoch>`), e.g.
 `--out run-hello` → `run-hello_1793972308/`. Each directory is self-contained
-(`run.json`, `matrix.csv`,
-`methods.csv`, `findings.json`, `graph.*`, `map.md`, `diff.csv`,
-`evidence.jsonl`, `raw/`).
+(`run.json`, `report.html`, `matrix.csv`,
+`methods.csv`, `findings.json`, `map.md`, `summary.json`, `command.txt`,
+`evidence.jsonl`, `raw/`; plus `diff.csv` with `--compare` and `graph.*` with
+`--graph`).

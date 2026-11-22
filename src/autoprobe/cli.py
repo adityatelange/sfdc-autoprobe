@@ -517,6 +517,8 @@ def _run() -> int:
                    help="output dir prefix (default run-<host>_<epoch>)")
     g.add_argument("--compare", default="", metavar="matrix.csv",
                    help="baseline matrix.csv for a remediation diff")
+    g.add_argument("--graph", action="store_true",
+                   help="also write graph.json / graph.dot (off by default)")
     g.add_argument("--quiet", action="store_true",
                    help="suppress progress; print only the final summary")
     g.add_argument("--verbose", action="store_true",
@@ -564,9 +566,10 @@ def _run() -> int:
     # trivial. Written now (the Fetcher just created the dir) so it survives
     # even if the scan crashes or is interrupted. Secrets are redacted.
     started_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    command_str = _invocation(sys.argv)
     (out / "command.txt").write_text(
         f"# sfdc-autoprobe run · {started_at}\n"
-        f"{_invocation(sys.argv)}\n", encoding="utf-8")
+        f"{command_str}\n", encoding="utf-8")
     if not args.quiet:
         # One compact line, no box: name · target · mode/limits. The output
         # directory prints once at the end, not here.
@@ -578,7 +581,7 @@ def _run() -> int:
             soft_wrap=True)
 
     seed_prefix = urlparse(args.seed).path.rstrip("/")
-    run = Run(seed=args.seed)
+    run = Run(seed=args.seed, command=command_str, started_at=started_at)
 
     prefixes = [seed_prefix]
     if args.discover:
@@ -822,19 +825,23 @@ def _run() -> int:
         progress.stop()
 
     run.requests = f.requests
-    graph = build_graph(run)
     findings(run)
     gaps = completeness(run)
-    write_outputs(run, graph, out)
+    # graph.* is opt-in (--graph): no test or consumer depends on it, so the
+    # default run no longer pays to build or write it.
+    graph = build_graph(run) if args.graph else None
+    write_outputs(run, out, graph=graph)
     write_html_report(run, out, gaps)
 
     diff_summary = None
     if args.compare:
         diff_summary = write_diff(compare(run, load_baseline(args.compare)), out)
 
+    # summary.json sources command/started from the canonical run, not a second
+    # recompute, so it can never disagree with command.txt / run.json.
     (out / "summary.json").write_text(json.dumps({
         "seed": run.seed, "requests": run.requests,
-        "command": _invocation(sys.argv), "started": started_at,
+        "command": run.command, "started": run.started_at,
         "prefixes": [{"key": p.key, "tech": p.tech, "objects": len(p.objects),
                       "methods": len(p.methods)} for p in run.prefixes],
         "findings": len(run.findings), "gaps": gaps, "diff": diff_summary,

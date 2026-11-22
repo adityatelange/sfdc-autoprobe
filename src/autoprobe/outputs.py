@@ -76,10 +76,11 @@ def write_diff(rows: list[dict], out: Path) -> dict:
                             ["site", "object", "state"])
         w.writeheader()
         w.writerows(rows)
+    # The state tally is returned and folded into summary.json["diff"]; it is no
+    # longer written as a separate diff-summary.json (redundant, unadvertised).
     summary: dict[str, int] = {}
     for r in rows:
         summary[r["state"]] = summary.get(r["state"], 0) + 1
-    (out / "diff-summary.json").write_text(json.dumps(summary, indent=2))
     return summary
 
 
@@ -389,7 +390,21 @@ td.fill,th.fill{width:auto;white-space:normal}
 .muted{color:var(--muted)}
 .empty{color:var(--muted);font-style:italic;padding:12px 0}
 footer{margin-top:40px;color:var(--muted);font-size:12px}
-@media print{tbody tr:hover{background:none}tr{break-inside:avoid}}
+/* collapsed evidence: native <details>, no script. Sensitive sample values live
+   inside; field names and counts stay in the always-visible summary. */
+details.ev{margin:6px 0;border:1px solid var(--line);border-radius:6px;
+  background:var(--card)}
+details.ev>summary{cursor:pointer;padding:7px 10px;font-weight:600;
+  font-size:13px;list-style:none}
+details.ev>summary::-webkit-details-marker{display:none}
+details.ev>summary::before{content:"\\25B8 ";color:var(--muted)}
+details.ev[open]>summary::before{content:"\\25BE "}
+details.ev .body{padding:0 10px 8px}
+.mask{color:var(--muted);font-family:ui-monospace,monospace;letter-spacing:1px}
+.redact-note{color:var(--muted);font-size:11px;font-style:italic;
+  padding:4px 10px}
+@media print{tbody tr:hover{background:none}tr{break-inside:avoid}
+  details.ev{break-inside:avoid}details.ev[open]>summary::before{content:""}}
 """
 
 
@@ -397,7 +412,238 @@ def _esc(x) -> str:
     return html.escape("" if x is None else str(x))
 
 
-def _report_html(run: Run, gaps: list[str]) -> str:
+def _scalar(v):
+    """Unwrap a GraphQL `{value: x}` field to x; pass scalars through."""
+    if isinstance(v, dict) and "value" in v:
+        return v["value"]
+    return v
+
+
+def _load_samples(out: Path | None, obj: str) -> list[dict]:
+    """Sampled record values for an object. They live in raw/samples-<obj>.json,
+    not in run.json (access['samples'] holds only counts), so read the raw file
+    when present; return [] when raw/ is absent (e.g. a re-render elsewhere)."""
+    if out is None:
+        return []
+    path = out / "raw" / f"samples-{obj}.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return []
+    return [r for r in data if isinstance(r, dict)] if isinstance(data, list) \
+        else []
+
+
+def _samples_section(run: Run, out: Path | None) -> list[str]:
+    """Record samples: field names + counts always visible; the actual guest-
+    readable values are collapsed and masked behind a <details> toggle."""
+    parts: list[str] = []
+    any_sample = False
+    for p in run.prefixes:
+        saved = (p.access or {}).get("samples")
+        if not isinstance(saved, dict) or not saved:
+            continue
+        if not any_sample:
+            parts.append('<h2 id="samples">record samples</h2>')
+            parts.append('<p class="sub">values the guest context could read '
+                         '(masked - expand to reveal). Treat as sensitive.</p>')
+            any_sample = True
+        parts.append(
+            f'<h3 style="font-size:13px;margin:16px 0 6px">'
+            f'<span class="tech">{_esc(p.key)}</span></h3>')
+        for obj, meta in sorted(saved.items()):
+            n_rec = (meta or {}).get("records") if isinstance(meta, dict) else 0
+            n_fld = (meta or {}).get("fields") if isinstance(meta, dict) else 0
+            rows = _load_samples(out, obj)
+            parts.append('<details class="ev"><summary>'
+                         f'<code>{_esc(obj)}</code> · {_esc(n_rec)} rows × '
+                         f'{_esc(n_fld)} fields</summary><div class="body">')
+            if not rows:
+                parts.append('<p class="redact-note">values not available '
+                             '(raw/ not present at render time)</p>')
+            else:
+                cols = [c for c in rows[0].keys()]
+                parts.append('<table><thead><tr>'
+                             + "".join(f'<th class="nowrap">{_esc(c)}</th>'
+                                       for c in cols)
+                             + '</tr></thead><tbody>')
+                for r in rows:
+                    parts.append("<tr>" + "".join(
+                        f'<td>{_esc(_scalar(r.get(c)))}</td>'
+                        if c == "Id" else
+                        f'<td><span class="mask">&#8226;&#8226;&#8226;&#8226;</span>'
+                        f'<details class="ev"><summary>show</summary>'
+                        f'<div class="body"><code>{_esc(_scalar(r.get(c)))}'
+                        f'</code></div></details></td>'
+                        for c in cols) + "</tr>")
+                parts.append("</tbody></table>")
+            parts.append("</div></details>")
+    return parts
+
+
+def _fields_section(run: Run) -> list[str]:
+    """Which safe scalar fields each object exposes (names only, not values)."""
+    parts: list[str] = []
+    any_f = False
+    for p in run.prefixes:
+        fm = (p.access or {}).get("fields")
+        if not isinstance(fm, dict) or not fm:
+            continue
+        if not any_f:
+            parts.append('<h2 id="fields">fields exposed</h2>')
+            any_f = True
+        parts.append(f'<h3 style="font-size:13px;margin:16px 0 6px">'
+                     f'<span class="tech">{_esc(p.key)}</span></h3>')
+        parts.append('<table><thead><tr><th class="nowrap">object</th>'
+                     '<th class="num">#</th><th class="fill">fields</th>'
+                     "</tr></thead><tbody>")
+        for obj, names in sorted(fm.items()):
+            names = names if isinstance(names, list) else []
+            parts.append(
+                f'<tr><td class="nowrap"><code>{_esc(obj)}</code></td>'
+                f'<td class="num">{len(names)}</td>'
+                f'<td class="fill"><code>{_esc(", ".join(map(str, names)))}'
+                f'</code></td></tr>')
+        parts.append("</tbody></table>")
+    return parts
+
+
+def _files_section(run: Run) -> list[str]:
+    """File inventory: document/version/attachment names, sizes, kinds, titles.
+    Body bytes are never inlined - only metadata."""
+    parts: list[str] = []
+    any_file = False
+    for p in run.prefixes:
+        files = p.files or {}
+        inv = files.get("inventory") or []
+        docs = files.get("doc_titles") or []
+        sampled = files.get("sampled_name")
+        extra_inv = {k: v for k, v in files.items()
+                     if k.endswith("_inventory") and isinstance(v, list) and v}
+        if not (inv or docs or sampled or extra_inv):
+            continue
+        if not any_file:
+            parts.append('<h2 id="files">file inventory</h2>')
+            any_file = True
+        parts.append(f'<h3 style="font-size:13px;margin:16px 0 6px">'
+                     f'<span class="tech">{_esc(p.key)}</span>'
+                     + (f' <span class="muted">sampled: {_esc(sampled)} '
+                        f'({_esc(files.get("sampled_bytes"))}B '
+                        f'{_esc(files.get("kind"))})</span>' if sampled else "")
+                     + '</h3>')
+        for label, rows in ([("ContentVersion", inv)]
+                            + sorted(extra_inv.items())):
+            if not rows:
+                continue
+            parts.append(f'<p class="sub">{_esc(label)}</p>')
+            parts.append('<table><thead><tr><th class="nowrap">name</th>'
+                         '<th class="num">bytes</th><th class="nowrap">kind</th>'
+                         '<th class="fill">id</th></tr></thead><tbody>')
+            for r in rows:
+                r = r if isinstance(r, dict) else {}
+                parts.append(
+                    f'<tr><td class="nowrap">{_esc(r.get("name"))}</td>'
+                    f'<td class="num">{_esc(r.get("bytes") or r.get("size"))}</td>'
+                    f'<td class="nowrap">{_esc(r.get("kind") or r.get("ext"))}</td>'
+                    f'<td class="fill muted"><code>{_esc(r.get("id"))}</code>'
+                    f'</td></tr>')
+            parts.append("</tbody></table>")
+        if docs:
+            parts.append(
+                '<details class="ev"><summary>document titles · '
+                f'{len(docs)}</summary><div class="body"><code>'
+                + _esc(", ".join(str((t or {}).get("title")) for t in docs[:50]))
+                + "</code></div></details>")
+    return parts
+
+
+def _model_section(run: Run) -> list[str]:
+    """Model layer: Network / ProcessDefinition / RecordType / Profile / guest
+    User rows the guest could read. Collapsed; developer-names and ids only."""
+    parts: list[str] = []
+    any_m = False
+    for p in run.prefixes:
+        model = (p.access or {}).get("model")
+        if not isinstance(model, dict) or not model:
+            continue
+        populated = {k: v for k, v in model.items()
+                     if isinstance(v, dict) and v.get("rows")}
+        if not populated:
+            continue
+        if not any_m:
+            parts.append('<h2 id="model">model layer</h2>')
+            any_m = True
+        parts.append(f'<h3 style="font-size:13px;margin:16px 0 6px">'
+                     f'<span class="tech">{_esc(p.key)}</span></h3>')
+        for obj, entry in sorted(populated.items()):
+            rows = entry.get("rows") or []
+            parts.append('<details class="ev"><summary>'
+                         f'<code>{_esc(obj)}</code> · {len(rows)} rows'
+                         '</summary><div class="body"><code>')
+            labels = []
+            for r in rows[:20]:
+                r = r if isinstance(r, dict) else {}
+                name = (_scalar(r.get("DeveloperName")) or _scalar(r.get("Name"))
+                        or _scalar(r.get("Id")) or "?")
+                labels.append(str(name))
+            parts.append(_esc(", ".join(labels)))
+            parts.append("</code></div></details>")
+    return parts
+
+
+_ACCESS_PATH_KEYS = (
+    ("self_registration", "self-registration"),
+    ("list_views", "list views"),
+    ("data_api_version", "Data API version"),
+    ("data_api_objects", "Data API sobjects"),
+    ("debug_mode", "guest debug mode"),
+    ("soap_api", "SOAP API"),
+    ("lwr_bridge", "LWR apex bridge"),
+    ("guest_user", "guest user id"),
+    ("document_download_path", "document download path"),
+)
+
+
+def _access_section(run: Run) -> list[str]:
+    """Compact status table of the access-path probes that today only surface
+    as findings (or not at all): self-reg, list views, Data API, debug, SOAP,
+    LWR bridge, guest identity, document path."""
+    parts: list[str] = []
+    rows: list[tuple[str, str, str]] = []
+    for p in run.prefixes:
+        acc = p.access or {}
+        for key, label in _ACCESS_PATH_KEYS:
+            if key not in acc:
+                continue
+            val = acc[key]
+            if key == "self_registration" and isinstance(val, dict):
+                txt = "enabled" if val.get("enabled") else "disabled"
+                if val.get("url"):
+                    txt += f" · {val['url']}"
+            elif key == "list_views" and isinstance(val, dict):
+                exposed = sum(
+                    1 for e in val.values() if isinstance(e, dict)
+                    for v in (e.get("views") or []) if v.get("records"))
+                txt = f"{len(val)} objects, {exposed} with readable records"
+            else:
+                txt = str(val)
+            rows.append((p.key, label, txt[:160]))
+    if not rows:
+        return parts
+    parts.append('<h2 id="access">access paths</h2>')
+    parts.append('<table><thead><tr><th class="nowrap">where</th>'
+                 '<th class="nowrap">path</th><th class="fill">result</th>'
+                 "</tr></thead><tbody>")
+    for key, label, txt in rows:
+        parts.append(
+            f'<tr><td class="muted nowrap">{_esc(key)}</td>'
+            f'<td class="nowrap">{_esc(label)}</td>'
+            f'<td class="fill"><code>{_esc(txt)}</code></td></tr>')
+    parts.append("</tbody></table>")
+    return parts
+
+
+def _report_html(run: Run, gaps: list[str], out: Path | None = None) -> str:
     parts: list[str] = []
     parts.append("<h1>sfdc-autoprobe report</h1>")
     generated = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -418,10 +664,22 @@ def _report_html(run: Run, gaps: list[str]) -> str:
     all_methods = [(p, m) for p in run.prefixes for m in p.methods]
     n_objects = sum(len(p.objects) for p in run.prefixes)
 
+    # Pre-build the new evidence sections so the index only links what rendered.
+    samples_parts = _samples_section(run, out)
+    fields_parts = _fields_section(run)
+    files_parts = _files_section(run)
+    model_parts = _model_section(run)
+    access_parts = _access_section(run)
+
     # index: id, label, count (None = no count shown), present?
     toc = [
         ("findings", "findings", len(run.findings), True),
         ("object-matrix", "object matrix", n_objects, True),
+        ("samples", "record samples", None, bool(samples_parts)),
+        ("fields", "fields exposed", None, bool(fields_parts)),
+        ("files", "file inventory", None, bool(files_parts)),
+        ("model", "model layer", None, bool(model_parts)),
+        ("access", "access paths", None, bool(access_parts)),
         ("object-home-urls", "object home URLs", len(home_rows),
          bool(home_rows)),
         ("apex-methods", "apex methods", len(all_methods), bool(all_methods)),
@@ -431,9 +689,8 @@ def _report_html(run: Run, gaps: list[str]) -> str:
     for anchor, label, count, present in toc:
         if not present:
             continue
-        parts.append(
-            f'<li><a href="#{anchor}">{_esc(label)}'
-            f'<span class="toc-n">{count}</span></a></li>')
+        n = "" if count is None else f'<span class="toc-n">{count}</span>'
+        parts.append(f'<li><a href="#{anchor}">{_esc(label)}{n}</a></li>')
     parts.append("</ul></nav>")
 
     # findings (severity-sorted; the sub line above carries the count)
@@ -486,6 +743,14 @@ def _report_html(run: Run, gaps: list[str]) -> str:
         parts.append("</tbody></table>")
     if not any_obj:
         parts.append('<p class="empty">no objects mapped</p>')
+
+    # evidence sections: the collected data behind the verdicts (each rendered
+    # only when present). Samples carry sensitive values, collapsed + masked.
+    parts += samples_parts
+    parts += fields_parts
+    parts += files_parts
+    parts += model_parts
+    parts += access_parts
 
     # object home URLs (CMCAppController.getAppBootstrapData)
     if home_rows:
@@ -543,13 +808,13 @@ def _report_html(run: Run, gaps: list[str]) -> str:
 
 
 def write_html_report(run: Run, out: Path, gaps: list[str]) -> None:
-    (out / "report.html").write_text(_report_html(run, gaps), encoding="utf-8")
+    (out / "report.html").write_text(
+        _report_html(run, gaps, out), encoding="utf-8")
 
 
-def write_outputs(run: Run, graph: dict, out: Path) -> None:
+def write_outputs(run: Run, out: Path, *, graph: dict | None = None) -> None:
     out.mkdir(parents=True, exist_ok=True)
     (out / "run.json").write_text(json.dumps(run.to_dict(), indent=2))
-    (out / "graph.json").write_text(json.dumps(graph, indent=2))
     (out / "findings.json").write_text(json.dumps(run.findings, indent=2))
 
     with (out / "matrix.csv").open("w", newline="", encoding="utf-8") as fh:
@@ -570,15 +835,17 @@ def write_outputs(run: Run, graph: dict, out: Path) -> None:
                 w.writerow([p.key, p.tech, m.cls, m.method,
                             m.classification, m.source])
 
-    # dot
-    lines = ["digraph autoprobe {", '  rankdir=LR;']
-    for n in graph["nodes"]:
-        label = n.get("object") or n.get("cls") or n.get("path") or n["id"]
-        lines.append(f'  "{n["id"]}" [label="{label}", shape=box];')
-    for e in graph["edges"]:
-        lines.append(f'  "{e["from"]}" -> "{e["to"]}" [label="{e["rel"]}"];')
-    lines.append("}")
-    (out / "graph.dot").write_text("\n".join(lines))
+    # graph.json + graph.dot: opt-in (--graph passes a prebuilt graph dict).
+    if graph is not None:
+        (out / "graph.json").write_text(json.dumps(graph, indent=2))
+        lines = ["digraph autoprobe {", '  rankdir=LR;']
+        for n in graph["nodes"]:
+            label = n.get("object") or n.get("cls") or n.get("path") or n["id"]
+            lines.append(f'  "{n["id"]}" [label="{label}", shape=box];')
+        for e in graph["edges"]:
+            lines.append(f'  "{e["from"]}" -> "{e["to"]}" [label="{e["rel"]}"];')
+        lines.append("}")
+        (out / "graph.dot").write_text("\n".join(lines))
 
     # human map
     md = ["# Autoprobe map", "", f"Seed: `{run.seed}`", "",

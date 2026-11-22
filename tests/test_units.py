@@ -33,7 +33,8 @@ from autoprobe.objects import (_count_via_getitems,  # noqa: E402
                                classic_controllers, classify_cell, counts,
                                data_api, debug_mode, document_path, fields,
                                set_debug_mode, site_map, soap_api)
-from autoprobe.outputs import findings  # noqa: E402
+from autoprobe.outputs import findings, _report_html  # noqa: E402
+from autoprobe.client import Run as _Run, SCHEMA_VERSION  # noqa: E402
 
 
 def test_classify_method() -> int:
@@ -971,6 +972,69 @@ def test_fields_graphql_fallback() -> int:
     return 4
 
 
+def test_run_roundtrip() -> int:
+    """Run.from_dict(to_dict()) reconstructs the model so derived writers can run
+    off a loaded run.json - the single-source-of-truth guarantee."""
+    p = PrefixInfo(host="h", prefix="/p")
+    p.tech = "aura"
+    p.org = "Org"
+    p.objects["Acct__c"] = Verdict("Acct__c", "n", count=5, edges=1, note="x")
+    p.methods.append(MethodInfo("C", "m", "read", "src", "d"))
+    p.access = {"self_registration": {"enabled": True}, "samples": {"Acct__c":
+                {"records": 3, "fields": 2}}}
+    p.files = {"kind": "pdf"}
+    run = Run(seed="s", command="cmd --redacted", started_at="2026-01-01")
+    run.prefixes = [p]
+    run.findings = [{"rule": "GUEST_ROWS", "severity": "High"}]
+    d = run.to_dict()
+    assert d["schema_version"] == SCHEMA_VERSION, d.get("schema_version")
+    assert d["command"] == "cmd --redacted"
+    rebuilt = Run.from_dict(d)
+    # Re-serializing the rebuilt run must equal the original dict (modulo the
+    # `finished` timestamp, which is stamped fresh each to_dict()).
+    d2 = rebuilt.to_dict()
+    d.pop("finished"), d2.pop("finished")
+    assert d == d2, "round-trip changed the canonical dict"
+    # typed objects came back as dataclasses, not raw dicts
+    assert rebuilt.prefixes[0].objects["Acct__c"].count == 5
+    assert rebuilt.prefixes[0].methods[0].classification == "read"
+    # schema mismatch is rejected cleanly
+    bad = dict(d, schema_version=999)
+    try:
+        Run.from_dict(bad)
+        raise AssertionError("expected ValueError on schema mismatch")
+    except ValueError:
+        pass
+    return 6
+
+
+def test_report_samples_masked() -> int:
+    """Sample values render collapsed/masked: the real value is only inside a
+    <details>, never in the always-visible flow; field names stay visible."""
+    import re as _re
+    import tempfile as _tf
+    from pathlib import Path as _P
+    d = _P(_tf.mkdtemp())
+    (d / "raw").mkdir()
+    (d / "raw" / "samples-Acct__c.json").write_text(json.dumps([
+        {"Id": "a01", "Email__c": {"value": "secret@example.com"}}]))
+    p = PrefixInfo(host="h", prefix="/p")
+    p.access = {"samples": {"Acct__c": {"records": 1, "fields": 1}}}
+    run = Run(seed="s")
+    run.prefixes = [p]
+    html = _report_html(run, [], d)
+    assert "record samples" in html, "samples section missing"
+    assert 'class="mask"' in html, "no mask bullets"
+    assert "Email__c" in html, "field name should be visible"
+    # the sensitive value must not survive once <details> blocks are stripped
+    stripped = _re.sub(r'<details class="ev">.*?</details>', "", html,
+                       flags=_re.S)
+    assert "secret@example.com" in html, "value should be present (collapsed)"
+    assert "secret@example.com" not in stripped, "value leaked outside details"
+    assert "<script" not in html, "report must stay script-free"
+    return 6
+
+
 def test_denial_marker() -> int:
     """Short printable refusal text is a denial, never a tiny file."""
     assert _is_denial_marker(b"There was an error.")
@@ -1276,7 +1340,8 @@ def main() -> int:
                test_unsupported_layers, test_oracle_finding,               test_cli_bounds, test_verdict_typing,
                test_count_via_getitems, test_counts_getitems_fallback,
                test_soap_api, test_fields_graphql_extractor,
-               test_fields_graphql_fallback, test_budgetless_transport,
+               test_fields_graphql_fallback, test_run_roundtrip,
+               test_report_samples_masked, test_budgetless_transport,
                test_default_scope_seed_host, test_scope_text_and_wildcards,
                test_denial_marker, test_error_attribution,
                test_malformed_aura, test_proxy_wiring,

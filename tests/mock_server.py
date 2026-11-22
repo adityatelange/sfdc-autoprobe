@@ -455,6 +455,30 @@ class H(BaseHTTPRequestHandler):
                 return self._send(200, json.dumps(
                     {"actions": [{"id": "1;a", "state": "SUCCESS",
                                   "returnValue": rv}]}))
+            # Record-sample fetch: {obj(first:N){edges{node{Id Field {value}...}}}}
+            # - a first:N (N can be >1) selecting scalar value-fields in node.
+            # Distinct from the first:1 count query (Id-only node). Return rows
+            # with fabricated values so the samples section has data to render.
+            m_rec = re.search(r"([A-Za-z][A-Za-z0-9_]*)\(first:(\d+)\)\s*\{"
+                              r"\s*edges\s*\{\s*node\s*\{([^}]*\{[^}]*\}[^}]*)\}",
+                              q)
+            if m_rec:
+                obj, take = m_rec.group(1), int(m_rec.group(2))
+                inner = m_rec.group(3)
+                fnames = re.findall(r"([A-Za-z][A-Za-z0-9_]*)\s*\{\s*value",
+                                    inner)
+                take = max(1, min(take, 3))
+                recs = []
+                for i in range(take):
+                    node = {"Id": f"{obj[:3]}00000000000{i}"}
+                    for fn in fnames:
+                        node[fn] = {"value": f"{fn}-val-{i}"}
+                    recs.append({"node": node})
+                rv = {"data": {"uiapi": {"query": {obj: {"edges": recs}}}},
+                      "errors": []}
+                return self._send(200, json.dumps(
+                    {"actions": [{"id": "1;a", "state": "SUCCESS",
+                                  "returnValue": rv}]}))
             names = re.findall(r"([A-Za-z][A-Za-z0-9_]*)\s*\(\s*first:1", q)
             block = {}
             errors = []

@@ -26,6 +26,12 @@ CONFIG_DESC = ("serviceComponent://ui.force.components.controllers.hostConfig."
                "HostConfigController/ACTION$getConfigData")
 COMMUNITY_APP = "siteforce:communityApp"
 
+# run.json shape version. Bump only on a breaking change to the structure that
+# consumers read (prefix/object/method/access shape); additive fields do not
+# bump. `Run.from_dict` validates it so a `render`/`--compare` consumer fails
+# clearly on an incompatible file rather than crashing obscurely.
+SCHEMA_VERSION = 1
+
 AURA_FW_RE = re.compile(r"/s/sfsites/auraFW/javascript/([A-Za-z0-9_.-]{10,})/")
 APP_JS_RE = re.compile(r"/s/sfsites/l/[^\"'<>;\s]+/(?:app|appcore)\.js[^\"'<>;\s]*")
 CONTEXT_URL_RE = re.compile(
@@ -54,6 +60,12 @@ class Verdict:
     edges: int | None = None    # rows returned by the same count read
     note: str = ""
 
+    @classmethod
+    def from_dict(cls, d: dict) -> "Verdict":
+        return cls(object=d.get("object", ""), verdict=d.get("verdict", ""),
+                   count=d.get("count"), edges=d.get("edges"),
+                   note=d.get("note", ""))
+
 
 @dataclass
 class MethodInfo:
@@ -62,6 +74,12 @@ class MethodInfo:
     classification: str
     source: str
     detail: str = ""
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "MethodInfo":
+        return cls(cls=d.get("cls", ""), method=d.get("method", ""),
+                   classification=d.get("classification", ""),
+                   source=d.get("source", ""), detail=d.get("detail", ""))
 
 
 @dataclass
@@ -85,6 +103,27 @@ class PrefixInfo:
     def key(self) -> str:
         return f"{self.host}{self.prefix}"
 
+    @classmethod
+    def from_dict(cls, d: dict) -> "PrefixInfo":
+        """Rebuild a PrefixInfo from its asdict() form. `access`/`files` are
+        free-form and kept as-loaded (JSON already coerced them); only the
+        typed objects/methods lists are reconstructed into dataclasses."""
+        p = cls(host=d.get("host", ""), prefix=d.get("prefix", ""))
+        p.tech = d.get("tech", "unknown")
+        p.status = d.get("status")
+        p.title = d.get("title", "")
+        p.org = d.get("org", "")
+        p.network = d.get("network", "")
+        p.site_prefix = d.get("site_prefix", "")
+        p.map_source = d.get("map_source", "")
+        p.objects = {k: Verdict.from_dict(v)
+                     for k, v in (d.get("objects") or {}).items()}
+        p.methods = [MethodInfo.from_dict(m) for m in (d.get("methods") or [])]
+        p.access = dict(d.get("access") or {})
+        p.files = dict(d.get("files") or {})
+        p.errors = list(d.get("errors") or [])
+        return p
+
 
 @dataclass
 class Run:
@@ -95,15 +134,43 @@ class Run:
     notes: list[str] = field(default_factory=list)
     requests: int = 0
     findings: list[dict] = field(default_factory=list)
+    # The exact (secret-redacted) invocation and start time, folded into the
+    # canonical record so summary.json / command.txt / a future `render` all
+    # read one source instead of recomputing from sys.argv.
+    command: str = ""
+    started_at: str = ""
 
     def to_dict(self) -> dict:
         return {
+            "schema_version": SCHEMA_VERSION,
             "seed": self.seed, "started": self.started, "finished": now(),
             "requests": self.requests,
+            "command": self.command, "started_at": self.started_at,
             "prefixes": [asdict(p) for p in self.prefixes],
             "leads": self.leads, "notes": self.notes,
             "findings": self.findings,
         }
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Run":
+        """Inverse of to_dict: rebuild a Run so the derived writers (CSV, HTML,
+        graph, diff) can run off a loaded run.json, making it the single source
+        of truth. Raises ValueError on an incompatible schema_version."""
+        ver = d.get("schema_version")
+        if ver is not None and ver != SCHEMA_VERSION:
+            raise ValueError(
+                f"run.json schema_version {ver!r} != supported "
+                f"{SCHEMA_VERSION}; regenerate with a matching tool version")
+        r = cls(seed=d.get("seed", ""))
+        r.started = d.get("started", "")
+        r.requests = d.get("requests", 0)
+        r.command = d.get("command", "")
+        r.started_at = d.get("started_at", "")
+        r.prefixes = [PrefixInfo.from_dict(p) for p in (d.get("prefixes") or [])]
+        r.leads = list(d.get("leads") or [])
+        r.notes = list(d.get("notes") or [])
+        r.findings = list(d.get("findings") or [])
+        return r
 
 
 def aura_context(fwuid: str = "x", loaded: dict | None = None) -> dict:
