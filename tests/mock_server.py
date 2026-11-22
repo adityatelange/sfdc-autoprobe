@@ -166,11 +166,33 @@ class H(BaseHTTPRequestHandler):
             self.headers.get("Cookie", ""))
         msg = form.get("message", ["{}"])[0]
         try:
-            action = json.loads(msg)["actions"][0]
+            all_actions = json.loads(msg)["actions"]
+            action = all_actions[0]
         except Exception:  # noqa: BLE001
             return self._send(400, '{"error":"bad message"}')
         desc = action.get("descriptor", "")
         params = action.get("params", {})
+
+        # getObjectInfo is sent as a real batch (one action per object) and the
+        # client matches responses back by action id. Honour every action and
+        # echo its id so the batch aligns 1:1 instead of collapsing to one.
+        if desc.endswith("getObjectInfo") and len(all_actions) > 1:
+            acts = []
+            for a in all_actions:
+                if not isinstance(a, dict):
+                    continue
+                obj = (a.get("params") or {}).get("objectApiName", "X")
+                if self.path.split("?")[0].startswith("/NoDescribe"):
+                    acts.append({"id": a.get("id"), "state": "ERROR",
+                                 "message": "FORBIDDEN"})
+                else:
+                    acts.append({"id": a.get("id"), "state": "SUCCESS",
+                                 "returnValue": {"fields": [
+                                     {"apiName": "Id", "dataType": "String"},
+                                     {"apiName": "Name", "dataType": "String"},
+                                     {"apiName": f"{obj}_Field__c",
+                                      "dataType": "String"}]}})
+            return self._send(200, json.dumps({"actions": acts}))
 
         if desc.endswith("getConfigData"):
             if path.startswith("/Junk"):
@@ -224,6 +246,12 @@ class H(BaseHTTPRequestHandler):
 
         if desc.endswith("getObjectInfo"):
             obj = params.get("objectApiName", "X")
+            # On /NoDescribe the Aura describe is refused (empty), forcing the
+            # field layer onto the GraphQL objectInfos fallback.
+            if path.startswith("/NoDescribe"):
+                return self._send(200, json.dumps(
+                    {"actions": [{"id": "1;a", "state": "ERROR",
+                                  "message": "FORBIDDEN"}]}))
             return self._send(200, json.dumps(
                 {"actions": [{"id": "1;a", "state": "SUCCESS",
                               "returnValue": {"fields": [
@@ -317,6 +345,19 @@ class H(BaseHTTPRequestHandler):
                     "id": "1;a", "state": "ERROR",
                     "message": "No service named executeGraphQL"}]}))
             q = params.get("query") or (params.get("queryInput") or {}).get("query", "")
+            if "objectInfos(apiNames:" in q:
+                # Field-layer fallback: return safe-typed fields for each named
+                # object so the describe can recover names when Aura refuses.
+                asked = re.findall(r'"([A-Za-z][A-Za-z0-9_]*)"', q)
+                infos = [{"ApiName": o, "fields": [
+                    {"ApiName": "Name", "dataType": "String"},
+                    {"ApiName": f"{o}_Email__c", "dataType": "Email"},
+                    {"ApiName": "CreatedById", "dataType": "Reference"}]}
+                    for o in asked]
+                rv = {"data": {"uiapi": {"objectInfos": infos}}, "errors": []}
+                return self._send(200, json.dumps(
+                    {"actions": [{"id": "1;a", "state": "SUCCESS",
+                                  "returnValue": rv}]}))
             if "ContentDocument(first:" in q and "Title {" in q:
                 rv = {"data": {"uiapi": {"query": {"ContentDocument": {
                     "edges": [

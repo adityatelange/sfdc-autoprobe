@@ -79,7 +79,10 @@ sfdc-autoprobe --seed https://host/ --authorized --discover --insecure
    none of the above names explains), `error` (query failed). The terminal
    summary relabels these; `matrix.csv` keeps raw codes and an `edges`
    column with the readable-row count.
-4. describe fields for rows>0 or PII-suggestive names
+4. describe fields for rows>0 or PII-suggestive names (Aura `getObjectInfo`,
+   batched; falls back to GraphQL `objectInfos` for names only where the Aura
+   describe is refused but the GraphQL bridge is live - the inverse of the
+   count matrix's `getItems` case)
 5. file layer: `ContentDocument` **and** `ContentVersion`, plus
    `Attachment`/`Document`; inventory of 5, `VersionData` or servlet fallback,
    magic-byte classification
@@ -316,7 +319,11 @@ Done (already shipped in this release): model layer
 - `apex://` class regex must not backtrack one character
   (`(?![A-Za-z0-9_/:"])`).
 - History values are `OldvalString`/`NewvalString`, not `OldValue`.
-- `getObjectInfo` returns `fields` as a dict, not a list.
+- `getObjectInfo` returns `fields` as a dict, not a list. It stays the primary
+  describe (its 200-vs-403 gives an access signal the plural GraphQL
+  `objectInfos` cannot); `objectInfos` is a name-only fallback, used only when
+  the Aura describe returned no `fields` (refused/dropped) and `gql_live` is
+  true, and it never carries an access verdict.
 - Reference and compound fields cannot take `{ value }`; excluded fields are
   dropped and the query retried.
 - Method classification tokenizes camelCase and lets a deny verb anywhere in
@@ -364,7 +371,7 @@ Done (already shipped in this release): model layer
 Both suites pass offline against the local mock:
 
 ```
-uv run python tests/test_units.py   -> 210 checks PASS
+uv run python tests/test_units.py   -> 217 checks PASS
 uv run python tests/test_smoke.py   -> 54 checks PASS
 ```
 
@@ -382,7 +389,7 @@ uv run python tests/test_smoke.py   -> 54 checks PASS
 
 ```bash
 uv run python tests/test_smoke.py      # 54 checks, local mock, no external traffic
-uv run python tests/test_units.py      # 210 checks, no network (incl. typed verdicts,
+uv run python tests/test_units.py      # 217 checks, no network (incl. typed verdicts,
                                        #  the denial-marker classifier and the
                                        #  login-gate promoted probe)
 ```
@@ -409,7 +416,7 @@ autoprobe/                       this package
 └── tests/
     ├── mock_server.py           local Experience Cloud mock
     ├── test_smoke.py            54 end-to-end checks, no external traffic
-    └── test_units.py            210 unit checks, no network
+    └── test_units.py            217 unit checks, no network
 ```
 
 Every run writes to `<--out>_<epoch>` (default `run-<host>_<epoch>`), e.g.

@@ -27,10 +27,11 @@ from autoprobe.client import (Fetcher, MethodInfo, PrefixInfo, Run,  # noqa: E40
                               split_apex_class)
 from autoprobe.classify import classify  # noqa: E402
 from autoprobe.http import Resp, Transport, scope_matches  # noqa: E402
-from autoprobe.objects import (_count_via_getitems, _errors_for_object,  # noqa: E402
+from autoprobe.objects import (_count_via_getitems,  # noqa: E402
+                               _errors_for_object, _fields_from_graphql_infos,
                                _is_denial_marker, _save_one_body, apex_rest,
                                classic_controllers, classify_cell, counts,
-                               data_api, debug_mode, document_path,
+                               data_api, debug_mode, document_path, fields,
                                set_debug_mode, site_map, soap_api)
 from autoprobe.outputs import findings  # noqa: E402
 
@@ -904,6 +905,72 @@ def test_soap_api() -> int:
     return 11
 
 
+def test_fields_graphql_extractor() -> int:
+    """objectInfos extraction keeps only the queried object's safe-typed fields."""
+    block = [
+        {"ApiName": "Acct__c", "fields": [
+            {"ApiName": "Name", "dataType": "String"},
+            {"ApiName": "Email__c", "dataType": "Email"},
+            {"ApiName": "OwnerId", "dataType": "Reference"},   # dropped
+            {"ApiName": "Loc__c", "dataType": "ADDRESS"}]},     # dropped
+        {"ApiName": "Other__c", "fields": [
+            {"ApiName": "Secret__c", "dataType": "String"}]},   # wrong object
+    ]
+    got = _fields_from_graphql_infos(block, "Acct__c")
+    assert got == ["Name", "Email__c"], got
+    assert _fields_from_graphql_infos(block, "Missing__c") == []
+    assert _fields_from_graphql_infos(None, "Acct__c") == []
+    return 3
+
+
+def test_fields_graphql_fallback() -> int:
+    """Aura describe empty + GraphQL live -> field names recovered via objectInfos."""
+    class Fake:
+        def __init__(self) -> None:
+            self.gql_queries: list = []
+
+        def aura_batch(self, prefix: str, actions, **kw):
+            # Aura getObjectInfo refused for every target: no fields.
+            return [{} for _ in actions]
+
+        def gql_live(self, prefix: str) -> bool:
+            return True
+
+        def gql(self, prefix: str, query: str, **kw):
+            self.gql_queries.append(query)
+            import re as _re
+            asked = _re.findall(r'"([A-Za-z][A-Za-z0-9_]*)"', query)
+            infos = [{"ApiName": o, "fields": [
+                {"ApiName": "Name", "dataType": "String"},
+                {"ApiName": f"{o}_Email__c", "dataType": "Email"},
+                {"ApiName": "CreatedById", "dataType": "Reference"}]}
+                for o in asked]
+            return {"data": {"uiapi": {"objectInfos": infos}}, "errors": []}
+
+    out = PrefixInfo(host="h", prefix="/p")
+    out.objects["Acct__c"] = Verdict("Acct__c", "n", count=3)
+    f = Fake()
+    fields(f, "/p", out, max_describe=5)  # type: ignore[arg-type]
+    assert out.access["fields"]["Acct__c"] == ["Name", "Acct__c_Email__c"], \
+        out.access.get("fields")
+    assert out.access.get("field_fallback", "").startswith("objectInfos"), \
+        out.access
+    assert any("objectInfos(apiNames:" in q for q in f.gql_queries), \
+        f.gql_queries
+
+    # Control: when GraphQL is NOT live, no fallback and no fields recovered.
+    class FakeDead(Fake):
+        def gql_live(self, prefix: str) -> bool:
+            return False
+
+    out2 = PrefixInfo(host="h", prefix="/p")
+    out2.objects["Acct__c"] = Verdict("Acct__c", "n", count=3)
+    fields(FakeDead(), "/p", out2, max_describe=5)  # type: ignore[arg-type]
+    assert "fields" not in out2.access, out2.access
+    assert "field_fallback" not in out2.access, out2.access
+    return 4
+
+
 def test_denial_marker() -> int:
     """Short printable refusal text is a denial, never a tiny file."""
     assert _is_denial_marker(b"There was an error.")
@@ -1208,7 +1275,8 @@ def main() -> int:
     for fn in (test_classify_method, test_oracle_state,
                test_unsupported_layers, test_oracle_finding,               test_cli_bounds, test_verdict_typing,
                test_count_via_getitems, test_counts_getitems_fallback,
-               test_soap_api, test_budgetless_transport,
+               test_soap_api, test_fields_graphql_extractor,
+               test_fields_graphql_fallback, test_budgetless_transport,
                test_default_scope_seed_host, test_scope_text_and_wildcards,
                test_denial_marker, test_error_attribution,
                test_malformed_aura, test_proxy_wiring,

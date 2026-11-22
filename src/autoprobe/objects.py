@@ -609,27 +609,109 @@ def describe(f: Fetcher, prefix: str, out: PrefixInfo, obj: str) -> list[str]:
     return cache[obj]
 
 
+def _fields_from_graphql_infos(block, obj: str) -> list[str]:
+    """Safe field names for one object from a GraphQL objectInfos response.
+
+    The uiapi shape is `{ApiName, fields:[{ApiName, dataType}]}` - distinct
+    from Aura getObjectInfo (`{apiName, dataType, compound}`), so it gets its
+    own extractor. Only SAFE_TYPES survive, matching the Aura path.
+    """
+    if not isinstance(block, list):
+        return []
+    names: list[str] = []
+    for info in block:
+        if not isinstance(info, dict):
+            continue
+        if (info.get("ApiName") or info.get("apiName")) != obj:
+            continue
+        for fld in info.get("fields") or []:
+            if not isinstance(fld, dict):
+                continue
+            if fld.get("dataType") not in SAFE_TYPES:
+                continue
+            api = fld.get("ApiName") or fld.get("apiName")
+            if api:
+                names.append(api)
+    return names
+
+
+def _fields_via_graphql(f: Fetcher, prefix: str, objs: list[str]) -> dict:
+    """Recover field names for objects via GraphQL objectInfos (≤100/call).
+
+    Fallback only: used when Aura getObjectInfo returned nothing and GraphQL is
+    live. It carries NO access signal (that stays the count matrix's job); it is
+    purely a last-resort name source, so the documented 403-ambiguity reason to
+    keep getObjectInfo as the primary describe is untouched.
+    """
+    out_map: dict[str, list[str]] = {}
+    for i in range(0, len(objs), 100):
+        batch = objs[i:i + 100]
+        api_list = json.dumps(batch, separators=(",", ":"))
+        q = ("query q { uiapi { objectInfos(apiNames:%s) "
+             "{ ApiName fields { ApiName dataType } } } }" % api_list)
+        try:
+            value = f.gql(prefix, q)
+        except (BudgetExceeded, HostNotAllowed):
+            raise
+        except Exception:  # noqa: BLE001
+            continue
+        block = (((value or {}).get("data") or {}).get("uiapi") or {}) \
+            .get("objectInfos")
+        if not isinstance(block, list):
+            continue
+        for o in batch:
+            got = _fields_from_graphql_infos(block, o)
+            if got:
+                out_map[o] = got
+    return out_map
+
+
 def fields(f: Fetcher, prefix: str, out: PrefixInfo,
            max_describe: int = 5) -> None:
     targets = [o for o, v in out.objects.items()
                if (v.count or 0) > 0 or PII_NAME_RE.search(o)][:max_describe]
     cache = out.access.setdefault("field_cache", {})
     # Describe all targets in ONE batched POST (was one POST per object).
-    # NOTE: the plural getObjectInfos(objectApiNames:[...]) was evaluated and
-    # rejected. Against a live org, a denied real object and a nonexistent one
+    # NOTE: the plural GraphQL objectInfos(apiNames:[...]) is NOT the primary
+    # describe. Against a live org, a denied real object and a nonexistent one
     # return byte-identical 403 FORBIDDEN, so it yields no access signal beyond
-    # 200-vs-403 (which singular getObjectInfo already gives) and no reliable
-    # not-in-schema code - only new parsing and an 8MB-truncation risk at large
-    # batch sizes. aura_batch already collapses the N singular describes into
-    # ~1 POST, so this stays on getObjectInfo. Don't "upgrade" it to the plural
-    # call unless a different host proves it returns distinguishing data.
+    # 200-vs-403 (which singular Aura getObjectInfo already gives) and no
+    # reliable not-in-schema code - only new parsing and an 8MB-truncation risk
+    # at large batch sizes. aura_batch already collapses the N singular
+    # describes into ~1 POST, so getObjectInfo stays primary. objectInfos is
+    # kept ONLY as a name-recovery fallback below, for the inverse of the count
+    # matrix's getItems case: a prefix where the Aura describe is refused but
+    # the GraphQL bridge is live. It never carries access signal.
     todo = [o for o in targets if o not in cache]
+    # Objects whose Aura describe returned nothing at all (dropped/refused
+    # action: a None/empty returnValue) - distinct from one that returned a
+    # real describe that simply held no safe-typed fields. Only the former is
+    # a candidate for the GraphQL fallback; the latter is a genuine empty.
+    refused: list[str] = []
     if todo:
         rvs = f.aura_batch(
             prefix,
             [(_OBJECT_INFO_DESC, {"objectApiName": o}) for o in todo])
         for o, rv in zip(todo, rvs):
             cache[o] = _fields_from_object_info(rv, o)
+            if not (isinstance(rv, dict) and rv.get("fields")):
+                refused.append(o)
+    # Fallback: Aura describe was refused for some targets (no returnValue). If
+    # GraphQL is live, recover their field names via objectInfos in one call.
+    # This never fires when Aura returned a real (even field-poor) describe.
+    if refused:
+        try:
+            live = f.gql_live(prefix)
+        except (BudgetExceeded, HostNotAllowed):
+            raise
+        except Exception:  # noqa: BLE001
+            live = False
+        if live:
+            recovered = _fields_via_graphql(f, prefix, refused)
+            for o, names in recovered.items():
+                cache[o] = names
+            if recovered:
+                out.access["field_fallback"] = "objectInfos (getObjectInfo refused)"
     for o in targets:
         names = cache.get(o) or []
         if names:
