@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="84 91 367.6 367.6" width="128" height="128">
+  <title>AutoProbe</title>
+  <defs><mask id="lens"><rect x="0" y="0" width="600" height="600" fill="#fff"/><circle cx="300" cy="256" r="58" fill="#000"/></mask></defs>
+  <path d="M366.5 322.5L421.6 377.6" stroke="#12345A" stroke-width="40" stroke-linecap="round"/>
+  <g fill="#0B96FF" mask="url(#lens)"><circle cx="150" cy="304" r="56"/><rect x="150" y="304" width="150" height="56"/><circle cx="214" cy="278" r="82"/><circle cx="300" cy="256" r="104"/></g>
+</svg>

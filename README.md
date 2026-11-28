@@ -1,7 +1,13 @@
+<div align="center">
+
+![](docs/sfdc-autoprobe-logo.svg)
+
 # sfdc-autoprobe
 
 [![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
+
+</div>
 
 **A standalone, unauthenticated surface mapper for Salesforce Experience
 Cloud sites.**
@@ -362,19 +368,6 @@ uv run python tests/test_units.py      # 238 unit checks, no network
 
 Run them before and after any change. See [AGENTS.md](AGENTS.md) for the
 full module layout, invariants, and development status.
-
-## Contributing
-
-Issues and PRs are welcome. Before opening one:
-
-1. Run both test suites (above) - they must pass before and after your change.
-2. Read [AGENTS.md](AGENTS.md) for the hard invariants (GraphQL envelope
-   quirks, history field names, classifier rules, etc.) that have caused
-   regressions before and must not be reintroduced.
-3. Keep new network calls read-only unless explicitly adding to the one
-   write path, and gate anything new behind a flag, not a default.
-4. Runs may contain live target data (`run-*` directories, HARs, captured
-   bundles) - these are gitignored; never commit them.
 
 ## License
 
