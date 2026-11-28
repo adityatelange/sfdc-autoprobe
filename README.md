@@ -1,10 +1,73 @@
 # sfdc-autoprobe
 
-Standalone Salesforce Experience Cloud surface mapper. Unauthenticated by
-default; optional read-only `--sid` / `--token` reuses an existing session.
-Stdlib plus `rich` for CLI output.
+[![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
 
-## Scan a domain - the command
+**A standalone, unauthenticated surface mapper for Salesforce Experience
+Cloud sites.**
+
+Point it at a community/site host and it classifies every reachable prefix
+(Aura / LWR / Visualforce / denied / dead), builds the guest-accessible
+object map, counts and samples what the guest user can actually read,
+pulls field descriptors, inventories files, walks Apex/Aura method
+surfaces, and raises findings - all read-only by default, with evidence
+for every claim it makes.
+
+No login flow is ever performed. An optional `--sid` / `--token` lets you
+*reuse* an existing authenticated session for read-only requests; the tool
+never authenticates on your behalf and the only write path
+(`--set-debug-mode`) is explicit, scoped, and off by default.
+
+> **Use responsibly.** This tool is for authorized security testing -
+> engagements you have permission to run, bug bounty programs that permit
+> this kind of enumeration, CTFs, and your own infrastructure. See
+> [Safety model](#safety-model) and [Legal / responsible use](#legal--responsible-use).
+
+## Table of contents
+
+- [Why](#why)
+- [Install](#install)
+- [Quick start](#quick-start)
+- [What it does per prefix](#what-it-does-per-prefix)
+- [Data handling - no bulk dump](#data-handling--no-bulk-dump)
+- [Aura component definitions](#aura-component-definitions--automatic-on-tested-sites)
+- [Options](#options)
+- [Output (per run)](#output-per-run)
+- [Safety model](#safety-model)
+- [Legal / responsible use](#legal--responsible-use)
+- [Tests](#tests)
+- [Contributing](#contributing)
+- [License](#license)
+
+## Why
+
+Salesforce Experience Cloud (formerly Community Cloud) sites routinely
+expose more to the **guest** user than their owners realize: the Aura/LWR
+data APIs behind a "login required" page frequently still answer
+unauthenticated, object permissions drift from what the page UI implies,
+and classic read-only controllers (`getItems`, `getLookupItems`) are easy
+to miss in a manual review. `sfdc-autoprobe` automates the enumeration a
+careful tester would do by hand - consistently, with every request logged
+as evidence - so you spend your time triaging findings instead of
+replaying Aura actions in Burp.
+
+## Install
+
+Requires Python 3.10+. Dependencies are `rich` and `rich-argparse` only -
+stdlib for everything else (HTTP, TLS, proxying).
+
+```bash
+# install the console script directly from the repo
+uv tool install git+https://github.com/adityatelange/sfdc-autoprobe
+sfdc-autoprobe --seed https://site.com --discover --probe-denied
+
+# or, from a local clone
+git clone https://github.com/adityatelange/sfdc-autoprobe
+cd sfdc-autoprobe
+uv run sfdc-autoprobe --seed https://site.com --discover --probe-denied
+```
+
+## Quick start
 
 The baseline run - host root, discover the rest, and probe login-gated
 prefixes whose Aura backend may still answer:
@@ -13,18 +76,18 @@ prefixes whose Aura backend may still answer:
 sfdc-autoprobe --seed https://site.com --discover --probe-denied
 ```
 
-`--probe-denied` is what catches the common Experience Cloud failure: the
-login **page** is gated (401/403/redirect) but the Aura data API behind it
-still executes unauthenticated. On a denied prefix it fires one `getConfigData`
-probe; if the backend answers, the prefix is promoted and fully enumerated,
-raising a High-severity `LOGIN_GATED_AURA` finding. It stays read-only. Add
-`--scope` if `--discover` may reach hosts beyond the seed that you are
-authorized to test, and `--budget N` for a hard request cap.
+`--probe-denied` is what catches the single most common Experience Cloud
+misconfiguration: the login **page** is gated (401/403/redirect) but the
+Aura data API behind it still executes unauthenticated. On a denied prefix
+it fires one `getConfigData` probe; if the backend answers, the prefix is
+promoted and fully enumerated, raising a High-severity `LOGIN_GATED_AURA`
+finding. It stays read-only. Add `--scope` if `--discover` may reach hosts
+beyond the seed that you are authorized to test, and `--budget N` for a
+hard request cap.
 
 The full-featured form, with explicit depth, caps, rate, and output dir:
 
 ```bash
-
 uv run sfdc-autoprobe \
   --seed https://service.example.com/ \
   --discover --depth 3 --max-prefixes 25 --probe-denied \
@@ -38,8 +101,8 @@ uv run sfdc-autoprobe \
   them (SIGINT keeps partial results). Pass `--budget N` only when you want a
   hard cap; exhausting an explicitly set cap still exits `3` with a
   completeness gap, while a budgetless run never truncates on its own.
-- `--discover` walks `robots.txt` → sitemap index → `sitemap-view-N.xml` →
-  page hints → bootstrap routes.
+- `--discover` walks `robots.txt` -> sitemap index -> `sitemap-view-N.xml` ->
+  page hints -> bootstrap routes.
 - `--fast` makes it cheaper (no oracle, 3 describes, 20 objects). It does **not**
   suppress file bodies: 5 bodies per site (smallest first, each ≤1 MB) are still
   saved unless you add `--counts-only` or `--no-files`. Drop `--fast` for a
@@ -48,13 +111,6 @@ uv run sfdc-autoprobe \
 - `--sid "$SID" --token "$AURA_TOKEN"` to reuse an existing authenticated
   session (read-only; no login flow).
 - Drop `--insecure` when the TLS chain validates.
-
-Install once instead of `uv run` each time:
-
-```bash
-uv tool install .
-sfdc-autoprobe --seed https://host/ --discover --insecure
-```
 
 ## What it does per prefix
 
@@ -160,36 +216,12 @@ For zero record data:
 `--counts-only` still reads `ContentVersion` metadata (names and sizes) but never
 requests the body.
 
-## Known limitations (2026-11-08)
-
-Fixed: count vs readability (decided by the same read and shown as
-`countable_not_readable` when refused), the `OPERATION_TOO_LARGE` mislabel
-(now `cost_guardrail`), three failure shapes sharing one verdict (now
-typed), and transient verdicts without retest (solo 3-attempt retests).
-
-Fixed: the denial marker (now recorded `denied_body`, never saved
-as a file), adapter-specific restrictions like `TopicAssignment`
-(`first:1000` retry on the `MALFORMED_QUERY` error text), and `--fast`
-downloading bodies (now metadata only).
-
-Remaining known gaps are the open items in Development status; no
-undocumented accuracy gap is known at this release.
-
 ## Aura component definitions - automatic on tested sites
 
-`siteforce:routerInitializer` returns the route table. `pageLoader`, called
-with the correct attributes (`viewId` = route `id`, `params.viewid` = the
-route `view_uuid`, `hasAttrVaringCmps:false`, `priority:"0"`, and
-`aura.context.uad:false`), returns the page's component definitions. The tool
-prioritizes `/` and other non-dynamic public routes, parses the response, and
-only falls back to `_def` ids if that yields no methods.
-
-Bundle discovery reads the real `auraFW/javascript/<fwuid>` and
-`/s/sfsites/l/.../app.js` URLs from the page `Link` header/HTML, reuses the
-loaded app id, and replays the `renderCtx` cookie. It no longer guesses
-`/s/sfsites/l/x/app.js` (which returns HTTP 400).
-
-Live check (2026-11-08): on a portal prefix the pageLoader path returned the full method list with no capture, where the older code path yielded only a handful. Class names live in `methods.csv`, not in this file.
+The route table comes from `siteforce:routerInitializer`; `pageLoader` then
+returns each page's component definitions. The tool prioritizes `/` and other
+non-dynamic public routes, parses the response, and only falls back to `_def`
+ids if that yields no methods.
 
 Some sites still refuse `auraCmpDef` for the generated `_def` id. For those, a
 browser capture remains the guaranteed fallback.
@@ -269,12 +301,15 @@ diff.csv          with --compare (state tally is in summary.json["diff"])
 graph.json/.dot   nodes + edges - only with --graph
 ```
 
-`report.html` now carries the **evidence behind each verdict**, not just the
+`report.html` carries the **evidence behind each verdict**, not just the
 verdicts: record samples are rendered **masked and collapsed** (field names and
 counts visible; values behind a toggle), so the report - like `run.json` and
 `raw/` - is sensitive and should be handled accordingly. `graph.json`/`graph.dot`
 are **opt-in** (`--graph`); nothing reads them by default. `diff-summary.json` is
 no longer written - its state tally lives in `summary.json["diff"]`.
+
+Every run writes to `<--out>_<epoch>` (default `run-<host>_<epoch>`), e.g.
+`--out run-hello` → `run-hello_1793972308/`. Each directory is self-contained.
 
 Exit codes: `0` complete, `2` refused (scope mismatch,
 `--probe-read` without allow-list), `3` completeness gap, `1` error.
@@ -307,149 +342,40 @@ sfdc-autoprobe --seed https://host/prefix \
 Use `--set-debug-mode off` to restore it. Without `--scope` the tool refuses
 with exit `2` before sending anything.
 
-## Development status (2026-11-08)
+## Legal / responsible use
 
-The typed verdict model shipped with edge-aware counting and solo
-retries for transient cells. Adds the model layer, `--doc-titles`,
-the denial-marker classifier, bodies off in `--fast`, and the
-`TopicAssignment` adapter retry. Adds the opt-in Aura-liveness probe
-for login-gated prefixes; the tool now drops the default request budget (0 = no
-cap; a truncation gap now only appears when an operator caps a run). This
-document keeps no
-live target data: what a run finds lives in the run
-directory (`run.json`, `matrix.csv`, `methods.csv`, `findings.json`), not
-in the repo.
-
-### Open items
-
-Done (already shipped in this release): model layer
-(`Network`, `ProcessDefinition`, `RecordType` developer names,
-`BusinessHours`, `AppMenuItem`, `Profile`, guest `User`), `--doc-titles N`,
-`denied_body` detection, `--fast` no longer downloads file bodies, and the
-`TopicAssignment` adapter retry (`first:1000`).
-
-| # | Item | Note |
-| --- | --- | --- |
-| 1 | Multi-context `VersionData` retry | on denial, retry the body with the community-app context harvested from the page; the guest context can deny where the community context returns the body |
-| 2 | Scope posturing | the default scope is the seed host automatically (no flag needed for a single hostname); widening requires an explicit `--scope`. `--set-debug-mode` still demands an explicit `--scope` |
-| 3 | `--bundle-map` | defs per prefix; `--bundles` is seed-only today |
-| 4 | Descriptor re-test on stubborn sites | a site may still refuse `auraCmpDef` for generated `_def` ids; retest it with the new pageLoader path |
-~~5~~ Aura liveness probe on `denied` prefixes - `--probe-denied` runs one `getConfigData` on a login-gated prefix; a live reply promotes the prefix to a full pass and raises the `LOGIN_GATED_AURA` finding.
-
-### Invariants (do not reintroduce)
-
-- GraphQL needs the `queryInput` envelope; `fwuid:"x"` triggers
-  `clientOutOfSync`; harvest the real fwuid from
-  `/s/sfsites/auraFW/javascript/<fwuid>/`.
-- `apex://` class regex must not backtrack one character
-  (`(?![A-Za-z0-9_/:"])`).
-- History values are `OldvalString`/`NewvalString`, not `OldValue`.
-- `getObjectInfo` returns `fields` as a dict, not a list. It stays the primary
-  describe (its 200-vs-403 gives an access signal the plural GraphQL
-  `objectInfos` cannot); `objectInfos` is a name-only fallback, used only when
-  the Aura describe returned no `fields` (refused/dropped) and `gql_live` is
-  true, and it never carries an access verdict.
-- Reference and compound fields cannot take `{ value }`; excluded fields are
-  dropped and the query retried.
-- Method classification tokenizes camelCase and lets a deny verb anywhere in
-  the name win; ambiguous names fail closed to `unknown`.
-- Error attribution reads structured `paths` first, then word-boundary text
-  match only (substring matching confuses `Note` with `ContentNote`).
-- Numeric CLI flags are range-checked; a budget-exhausted run exits `3` with a
-  completeness gap instead of pretending to be clean.
-- Services Data API discovery stores version, count and names only, never
-  records.
-- The count matrix is GraphQL-first; the `getItems` fallback fires only when a
-  cell is transient **and** `gql_live(prefix)` is false, so GraphQL-healthy
-  sites never pay for it. Fallback counts are tagged `via getItems` and mapped
-  through `classify_cell`, keeping the same typed verdicts (the returned page
-  stands in for `edges` to prove readability). The same inversion backs the
-  field describe (GraphQL `objectInfos` when Aura `getObjectInfo` is refused)
-  and record samples (classic `getItems` records when GraphQL is off) - all
-  three keep GraphQL primary and fall back only on the dead transport.
-- The SOAP probe never treats reachability as exposure: without `--sid` it
-  records `reachable (auth required)`; only a `--sid` `getUserInfo` that
-  returns `getUserInfoResponse` raises `session_valid`. An HTML/404 (no SOAP
-  envelope) is `not_soap`. The SID travels in the `<sessionId>` body header and
-  is never written to `access`/evidence.
-- Object-type discovery stays target-derived and unfiltered
-  (`apiNamesToKeyPrefixes`, `supportedEntities`, `/sobjects`,
-  `EntityDefinition`, `--types FILE`); never filter back to `__c` only.
-- `--sid` becomes `Cookie: sid=` (and the SOAP `<sessionId>` header);
-  `--token` becomes `aura.token`; no login flow is ever performed.
-- File bodies fall back to the servlet when GraphQL has no `VersionData`.
-- Experience sites use `/prefix/s/` as the page root; never fetch `/prefix/`
-  (it 301-loops and burns budget).
-- `fwuid`, `loaded` app id and `app.js` URLs come from the page `Link` header
-  or HTML; `/s/sfsites/l/x/app.js` is a wrong guess (400).
-- Site-set cookies (`renderCtx`) are replayed with a minimal jar; `gql()` must
-  pass `fwuid=None` so it uses the harvested value.
-- Login redirects are classified `denied` before any Aura POST; the only
-  exception is the explicit `--probe-denied` single getConfigData probe,
-  which the default run never performs.
-- Aura probes use `ApexActionController/ACTION$execute` and read
-  `actions[0].state` plus `actions[0].error[]`, not the HTTP status; success
-  detection tolerates JSON whitespace.
-- When porting classifier logic: classify from the full error text with
-  whitespace flattened, and count per record, not per line (textarea
-  descriptions contain embedded newlines).
-
-### Verification
-
-Both suites pass offline against the local mock:
-
-```
-uv run python tests/test_units.py   -> 238 checks PASS
-uv run python tests/test_smoke.py   -> 66 checks PASS
-```
-
-### Operational cautions
-
-- HARs and captured bundles may contain session cookies and customer content;
-  `.gitignore` excludes `*.har`, `capture*.js`, `*-cmpdef.js`.
-- The tool never invokes write-classified Apex methods. The single write is
-  `--set-debug-mode`, explicit and scoped. Empty-param writes against real
-  Apex endpoints have created records in the past; keep write invocation
-  behind `--allow-list`.
-- Use `--proxy` when Burp is running.
+Run this only against systems you own, or are explicitly authorized to
+test (a signed engagement, a bug bounty program's in-scope assets, your
+own Salesforce org/sandbox, or a CTF target). Unauthenticated enumeration
+of a live site still generates real traffic against someone else's
+infrastructure - respect `--rate`, `--budget`, and the scope you're given.
+The maintainers accept no liability for misuse; see [LICENSE](LICENSE).
 
 ## Tests
 
+Both suites pass offline against the local mock - no external traffic:
+
 ```bash
-uv run python tests/test_smoke.py      # 66 checks, local mock, no external traffic
-uv run python tests/test_units.py      # 238 checks, no network (incl. typed verdicts,
-                                       #  the denial-marker classifier and the
-                                       #  login-gate promoted probe)
+uv run python tests/test_smoke.py      # 66 end-to-end checks
+uv run python tests/test_units.py      # 238 unit checks, no network
 ```
 
-## Layout
+Run them before and after any change. See [AGENTS.md](AGENTS.md) for the
+full module layout, invariants, and development status.
 
-```
-autoprobe/                       this package
-├── pyproject.toml               uv/pip metadata, console script
-├── README.md                    this file
-├── .gitignore
-├── src/autoprobe/
-│   ├── cli.py                   arguments + orchestration
-│   ├── http.py                  stdlib transport: proxy, TLS, rate, budget, evidence
-│   ├── client.py                Fetcher: Aura + GraphQL helpers, method classifier
-│   ├── discovery.py             robots, sitemaps, routes, LWR views
-│   ├── classify.py              prefix verdict: aura | lwr | vf | denied | dead
-│   ├── objects.py               object map, count matrix, fields, file layer
-│   ├── history.py               typed history rows (OldvalString/NewvalString)
-│   ├── aura.py                  route table, pageLoader, def fetch, bundle parse
-│   ├── apex.py                  descriptors, class oracle, allow-listed reads
-│   ├── outputs.py               graph, matrix/methods csv, findings, diff
-│   └── state.py                 per-site capture registry
-└── tests/
-    ├── mock_server.py           local Experience Cloud mock
-    ├── test_smoke.py            66 end-to-end checks, no external traffic
-    └── test_units.py            238 unit checks, no network
-```
+## Contributing
 
-Every run writes to `<--out>_<epoch>` (default `run-<host>_<epoch>`), e.g.
-`--out run-hello` → `run-hello_1793972308/`. Each directory is self-contained
-(`run.json`, `report.html`, `matrix.csv`,
-`methods.csv`, `findings.json`, `map.md`, `summary.json`, `command.txt`,
-`evidence.jsonl`, `raw/`; plus `diff.csv` with `--compare` and `graph.*` with
-`--graph`).
+Issues and PRs are welcome. Before opening one:
+
+1. Run both test suites (above) - they must pass before and after your change.
+2. Read [AGENTS.md](AGENTS.md) for the hard invariants (GraphQL envelope
+   quirks, history field names, classifier rules, etc.) that have caused
+   regressions before and must not be reintroduced.
+3. Keep new network calls read-only unless explicitly adding to the one
+   write path, and gate anything new behind a flag, not a default.
+4. Runs may contain live target data (`run-*` directories, HARs, captured
+   bundles) - these are gitignored; never commit them.
+
+## License
+
+GPL-3.0-only - see [LICENSE](LICENSE).
