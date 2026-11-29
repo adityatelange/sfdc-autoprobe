@@ -1,0 +1,116 @@
+// sfdc-autoprobe run pipeline (hand-written; not the per-run graph.dot from --graph).
+//
+// To edit: change this file, then re-render:
+//   dot -Tsvg docs/pipeline.dot -o docs/pipeline.svg
+// Keep it 7-bit ASCII (editor previews base64 it with btoa).
+//
+// Sections, top to bottom:
+//   1. theme   graph / node / edge defaults (GitHub Primer colours)
+//   2. boxes   one line per box:   id [label=<<B>name</B><BR/>detail>]
+//   3. arrows  one line per arrow: a -> b [label="..."]
+//   4. layout  rank pins; only touch to rearrange
+//   5. legend  the key; rarely touched
+//
+// Label gotchas: use <BR/> for line breaks; write < > as &lt; &gt;.
+
+digraph sfdc_autoprobe {
+
+  // ---- 1. theme -------------------------------------------------------
+  rankdir=TB; compound=true; newrank=true;
+  pad=0.4; nodesep=0.4; ranksep=0.42; bgcolor=white;
+  fontname="Helvetica,Arial,sans-serif"; fontcolor="#1f2328";
+  labelloc=t; fontsize=16;
+  label=<<B>sfdc-autoprobe - run pipeline</B><BR/><FONT POINT-SIZE="11" COLOR="#59636e">read-only by default - every request logged to evidence.jsonl</FONT><BR/><FONT POINT-SIZE="14"> </FONT>>;
+
+  node [shape=box, style="rounded,filled", fontname="Helvetica,Arial,sans-serif", fontsize=11,
+        fillcolor="#f6f8fa", color="#d1d9e0", fontcolor="#1f2328", margin="0.36,0.12"];
+  edge [color="#0969da", fontcolor="#0969da", fontname="Helvetica-Bold", fontsize=11,
+        arrowsize=0.9, penwidth=1.4];
+
+  // ---- 2. boxes -------------------------------------------------------
+  seed  [label=<<B>START</B><BR/>input: --seed https://site>,
+         fillcolor="#dafbe1", color="#1a7f37", fontcolor="#1a7f37"];
+  scope [label=<<B>scope gate</B><BR/>seed host by default<BR/>--scope widens>];
+  disc  [label=<<B>discovery (--discover)</B><BR/>robots, sitemap index,<BR/>sitemap-view-N, page hints,<BR/>bootstrap routes>];
+  plist [label=<<B>prefix list</B><BR/>each probed in turn>,
+         fillcolor="#0969da", color="#0550ae", fontcolor=white];
+
+  subgraph cluster_prefix {
+    label="for each prefix"; labeljust=l; fontsize=12;
+    style="rounded,dashed"; color="#d1d9e0"; margin=24;
+
+    classify [label=<<B>classify</B><BR/>aura - lwr - vf - denied - dead>];
+
+    // opt-in probes: yellow
+    node [fillcolor="#fff8c5", color="#9a6700", fontcolor="#633c01"];
+    probe_denied [label=<<B>--probe-denied</B><BR/>1 getConfigData on a gated prefix;<BR/>a live reply promotes it (LOGIN_GATED_AURA)>];
+    probe_read   [label=<<B>--probe-read</B><BR/>allow-listed read methods only>];
+
+    // the one write: red
+    node [fillcolor="#ffebe9", color="#cf222e", fontcolor="#a40e26"];
+    set_debug [label=<<B>--set-debug-mode</B><BR/>the one WRITE;<BR/>requires --scope>];
+
+    // enumeration layers: blue, numbered in run order
+    subgraph cluster_layers {
+      label="enumeration layers (read-only)"; labeljust=l; fontsize=11;
+      fontcolor="#59636e"; style=rounded; color="#d1d9e0"; margin=18;
+      node [fillcolor="#ddf4ff", color="#54aeff", fontcolor="#1f2328"];
+      obj  [label="1. object map"];
+      cnt  [label="2. count matrix"];
+      acc  [label="3. access paths"];
+      fld  [label="4. field describe"];
+      fil  [label="5. file layer"];
+      hist [label="6. history + record samples"];
+      mdl  [label="7. model layer"];
+      apex [label="8. apex descriptors + oracle"];
+    }
+  }
+
+  find [label=<<B>findings</B><BR/>rule-based,<BR/>each with evidence>];
+  comp [label=<<B>completeness</B><BR/>gaps, exit code>];
+  out  [label=<<B>outputs</B><BR/>run-&lt;host&gt;_&lt;epoch&gt;/<BR/>run.json, report.html,<BR/>matrix.csv, methods.csv,<BR/>findings.json, evidence.jsonl>,
+        fillcolor="#1f2328", color="#1f2328", fontcolor=white];
+
+  // ---- 3. arrows ------------------------------------------------------
+  seed -> scope -> disc -> plist -> classify;
+
+  // (spaces inside the quotes keep arrow labels off their lines)
+  classify     -> obj          [label="  live  "];
+  // dir=back: the arrow still points classify -> probe_denied, but probe_denied is drawn on the left
+  probe_denied -> classify     [label="  denied?  ",  style=dashed, color="#9a6700", fontcolor="#9a6700", dir=back];
+  probe_denied -> obj          [label="  promote  ", style=dashed, color="#9a6700", fontcolor="#9a6700"];
+
+  obj -> cnt -> acc -> fld;
+  fld -> fil [constraint=false, color="#54aeff"];
+  fil -> hist -> mdl -> apex;
+
+  apex -> probe_read [style=dashed, color="#9a6700"];
+  apex -> set_debug  [style=dashed, color="#cf222e"];
+  apex -> find       [ltail=cluster_prefix];
+  find -> comp -> out;
+
+  // ---- 4. layout ------------------------------------------------------
+  // Each line below is one horizontal row; fewer rows = a shorter diagram.
+  {rank=same; seed; scope; disc; plist;}         // front of the pipeline
+  {rank=same; classify; probe_denied;}
+  {rank=same; obj;  fil;}                        // layers: two columns of four (1-4 | 5-8)
+  {rank=same; cnt;  hist;}
+  {rank=same; acc;  mdl;}
+  {rank=same; fld;  apex;}
+  {rank=same; probe_read; set_debug;}
+  {rank=same; legend; find; comp; out;}          // bottom row, below the cluster; legend fills its empty left
+  set_debug  -> find [style=invis];
+  probe_read -> find [style=invis, weight=10];   // heavy weight: pulls the results row left, under --probe-read
+  legend     -> find [style=invis];
+
+  // ---- 5. legend ------------------------------------------------------
+  legend [shape=plain, style="", label=<
+    <TABLE BORDER="0" CELLBORDER="0" CELLSPACING="3" CELLPADDING="3">
+      <TR><TD COLSPAN="2" ALIGN="LEFT"><B>legend</B></TD></TR>
+      <TR><TD WIDTH="22" HEIGHT="14" BORDER="1" BGCOLOR="#ddf4ff" COLOR="#54aeff"></TD><TD ALIGN="LEFT">enumeration layer (read-only)</TD></TR>
+      <TR><TD WIDTH="22" HEIGHT="14" BORDER="1" BGCOLOR="#fff8c5" COLOR="#9a6700"></TD><TD ALIGN="LEFT">opt-in probe (--probe-denied / --probe-read)</TD></TR>
+      <TR><TD WIDTH="22" HEIGHT="14" BORDER="1" BGCOLOR="#ffebe9" COLOR="#cf222e"></TD><TD ALIGN="LEFT">write path, off by default (--set-debug-mode)</TD></TR>
+      <TR><TD WIDTH="22" HEIGHT="14" BORDER="1" BGCOLOR="#0969da" COLOR="#0550ae"></TD><TD ALIGN="LEFT">solid arrow = default flow</TD></TR>
+      <TR><TD WIDTH="22" HEIGHT="14"><FONT COLOR="#9a6700"><B>- -</B></FONT></TD><TD ALIGN="LEFT">dashed arrow = opt-in / promote</TD></TR>
+    </TABLE>>];
+}

@@ -105,6 +105,8 @@ See [Options](#options) for the full list.
 
 ## What it does
 
+![sfdc-autoprobe run pipeline](docs/pipeline.svg)
+
 With `--discover`, it first maps the target's surface - walking `robots.txt`
 → sitemap index → `sitemap-view-N.xml` → page hints → bootstrap routes to
 find every prefix to probe. Then, for each one, a run gives you:
