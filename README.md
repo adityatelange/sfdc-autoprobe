@@ -34,7 +34,7 @@ never authenticates on your behalf and the only write path
 - [Why](#why)
 - [Install](#install)
 - [Quick start](#quick-start)
-- [What it does per prefix](#what-it-does-per-prefix)
+- [What it does](#what-it-does)
 - [Data handling - no bulk dump](#data-handling--no-bulk-dump)
 - [Aura component definitions](#aura-component-definitions--automatic-on-tested-sites)
 - [Options](#options)
@@ -47,15 +47,12 @@ never authenticates on your behalf and the only write path
 
 ## Why
 
-Salesforce Experience Cloud (formerly Community Cloud) sites routinely
-expose more to the **guest** user than their owners realize: the Aura/LWR
-data APIs behind a "login required" page frequently still answer
-unauthenticated, object permissions drift from what the page UI implies,
-and classic read-only controllers (`getItems`, `getLookupItems`) are easy
-to miss in a manual review. `sfdc-autoprobe` automates the enumeration a
-careful tester would do by hand - consistently, with every request logged
-as evidence - so you spend your time triaging findings instead of
-replaying Aura actions in Burp.
+Experience Cloud sites routinely expose more to the **guest** user than
+their owners realize - the data API behind a "login required" page often
+still answers unauthenticated, and object permissions drift from what the
+UI implies. `sfdc-autoprobe` automates the enumeration a careful tester
+would do by hand, logs every request as evidence, and hands you findings to
+triage instead of Aura actions to replay in Burp.
 
 ## Install
 
@@ -75,164 +72,91 @@ uv run sfdc-autoprobe --seed https://site.com --discover --probe-denied
 
 ## Quick start
 
-The baseline run - host root, discover the rest, and probe login-gated
-prefixes whose Aura backend may still answer:
+Point it at a host, let it discover the rest, and probe login-gated
+prefixes whose backend may still answer:
 
 ```bash
 sfdc-autoprobe --seed https://site.com --discover --probe-denied
 ```
 
-`--probe-denied` is what catches the single most common Experience Cloud
-misconfiguration: the login **page** is gated (401/403/redirect) but the
-Aura data API behind it still executes unauthenticated. On a denied prefix
-it fires one `getConfigData` probe; if the backend answers, the prefix is
-promoted and fully enumerated, raising a High-severity `LOGIN_GATED_AURA`
-finding. It stays read-only. Add `--scope` if `--discover` may reach hosts
-beyond the seed that you are authorized to test, and `--budget N` for a
-hard request cap.
+That's the whole baseline. `--probe-denied` catches the most common
+Experience Cloud misconfiguration - a gated login **page** in front of a
+data API that still executes unauthenticated - and raises a High-severity
+`LOGIN_GATED_AURA` finding when it does. Everything stays read-only.
 
-The full-featured form, with explicit depth, caps, rate, and output dir:
+There is **no request budget by default**; the run goes until it finishes or
+you stop it (Ctrl-C keeps partial results). Add `--budget N` for a hard cap,
+and `--scope` if discovery may reach hosts beyond the seed.
 
-```bash
-uv run sfdc-autoprobe \
-  --seed https://service.example.com/ \
-  --discover --depth 3 --max-prefixes 25 --probe-denied \
-  --max-objects 40 --budget 900 --rate 5 \
-  --insecure \
-  --out run-service
-```
+Common additions:
 
-- `--seed` takes the host **root** (or any prefix) - discovery finds the rest.
-- There is **no request budget by default**: runs go until the operator stops
-  them (SIGINT keeps partial results). Pass `--budget N` only when you want a
-  hard cap; exhausting an explicitly set cap still exits `3` with a
-  completeness gap, while a budgetless run never truncates on its own.
-- `--discover` walks `robots.txt` -> sitemap index -> `sitemap-view-N.xml` ->
-  page hints -> bootstrap routes.
-- `--fast` makes it cheaper (no oracle, 3 describes, 20 objects). It does **not**
-  suppress file bodies: 5 bodies per site (smallest first, each ≤1 MB) are still
-  saved unless you add `--counts-only` or `--no-files`. Drop `--fast` for a
-  full pass; the command above is the full one.
-- `--proxy http://127.0.0.1:8080` if you want Burp in the path.
-- `--sid "$SID" --token "$AURA_TOKEN"` to reuse an existing authenticated
-  session (read-only; no login flow).
-- Drop `--insecure` when the TLS chain validates.
+| Add | When |
+| --- | --- |
+| `--scope "h1,h2"` | discovery may reach other in-scope hosts |
+| `--budget 900` | you want a hard request cap |
+| `--rate 5` | throttle to 5 req/s |
+| `--proxy http://127.0.0.1:8080` | route through Burp |
+| `--sid "$SID" --token "$AURA_TOKEN"` | reuse an existing session (read-only) |
+| `--insecure` | the TLS chain doesn't validate |
+| `--fast` | cheaper pass (no oracle, fewer describes/objects, metadata-only files) |
+| `--out run-service` | name the output directory |
 
-## What it does per prefix
+See [Options](#options) for the full list.
 
-1. classify: Aura / LWR / Visualforce / denied / dead / non-SF
-2. capture the **per-site** object map (`getConfigData`/`getCurrentApp`
-   `apiNamesToKeyPrefixes` + `supportedEntities`, REST `/sobjects`, all
-   `EntityDefinition` pages, `--types FILE`)
-3. count matrix - GraphQL-first, with a classic `getItems` fallback on
-   prefixes where the uiapi GraphQL bridge is disabled (detected with one
-   `User{totalCount}` liveness probe; cells that would otherwise read as
-   `transport_dropped` are re-counted through
-   `SelectableListDataProviderController/getItems` and tagged `via getItems`).
-   One typed verdict per object, never an empty cell:
-   `n` (guest-readable rows came back with the count), `0` (countable but
-   empty), `countable_not_readable` (`totalCount>0` but zero readable rows,
-   the `RecordType` shape), `not_in_schema` (object absent from this site's
-   schema), `cost_guardrail` (`OPERATION_TOO_LARGE` cost limit: reachable,
-   row count unproven), `context_required` (present but needs a parent or
-   filter the guest does not hold), `transport_dropped` (action dropped
-   before execution; retried solo up to 3 times), `no_access` (a true refusal
-   none of the above names explains), `error` (query failed). The terminal
-   summary relabels these; `matrix.csv` keeps raw codes and an `edges`
-   column with the readable-row count.
-4. describe fields for rows>0 or PII-suggestive names (Aura `getObjectInfo`,
-   batched; falls back to GraphQL `objectInfos` for names only where the Aura
-   describe is refused but the GraphQL bridge is live - the inverse of the
-   count matrix's `getItems` case)
-5. file layer: `ContentDocument` **and** `ContentVersion`, plus
-   `Attachment`/`Document`; inventory of 5, `VersionData` or servlet fallback,
-   magic-byte classification
-6. history rows with `OldvalString` / `NewvalString`
-7. access paths: guest identity, guest debug-mode flag, list views,
-   self-registration, LWR bridge/data, Apex REST `/services/apexrest/` and
-   `/apex/` (Aura included), classic read-only controllers (`getItems`,
-   `getLookupItems`), `getPageComponent` document path, the Services Data
-   API version/sobjects index, and a SOAP partner-API probe (reachability is
-   reported `reachable (auth required)`, never a finding; with `--sid` a
-   `getUserInfo` read that transacts raises `session_valid`)
-8. Apex descriptors: LWR view bundles automatically; Aura via route table,
-   pageLoader, captured defs (see below)
-9. class-existence oracle on every discovered class - **never executes a method**
-10. model layer - six cheap reads (site record, `ProcessDefinition` catalogue,
-    `RecordType` developer names, `BusinessHours`, `AppMenuItem`,
-    `Profile`, guest `User`); `--no-model` skips it
-11. doc titles - `--doc-titles N` enumerates up to N `ContentDocument` titles
-    (metadata only, one read)
-12. optional: read-only probes with `--probe-read` + `--allow-list` (Aura and
-    LWR)
+## What it does
 
-Object-type discovery is target-derived and always on: it merges advertised
-types from Aura (`apiNamesToKeyPrefixes` + `rootLayoutConfig...supportedEntities`),
-the Services Data API `/sobjects` index, and every `EntityDefinition` page.
-`--types FILE` adds operator-supplied names (for example an external wordlist);
-`--max-objects` still caps how many are probed.
+With `--discover`, it first maps the target's surface - walking `robots.txt`
+→ sitemap index → `sitemap-view-N.xml` → page hints → bootstrap routes to
+find every prefix to probe. Then, for each one, a run gives you:
 
-Managed-package class names (`apex://ns.Class/ACTION$m`,
-`@salesforce/apex/ns.Class.m`) are preserved and split into
-`namespace`/`classname` when probed.
+- **a classification** - Aura / LWR / Visualforce / denied / dead / non-SF;
+- **the guest-accessible object map** - every object type the site advertises,
+  derived from the target itself (not a wordlist, though `--types FILE` adds
+  one);
+- **a count matrix** - one typed verdict per object (readable count, empty,
+  countable-but-not-readable, out-of-schema, needs-context, and so on), so no
+  cell is ever silently blank;
+- **field descriptors** for objects with rows or PII-suggestive names;
+- **a file inventory** - `ContentDocument`/`ContentVersion`, `Attachment`,
+  `Document`, with up to 5 bodies pulled (≤1 MB each, magic-byte classified);
+- **the method surface** - Apex/Aura descriptors, with a class-existence oracle
+  that **never executes a method**;
+- **access paths** - guest identity, list views, self-registration, Apex REST,
+  classic read-only controllers, Data API and SOAP reachability;
+- **findings** - every one backed by a recorded request in `evidence.jsonl`.
 
-Visualforce prefixes are classified but descriptor enumeration is not
-implemented: they carry `methods_unimplemented` in `run.json` instead of a
-silent `methods=0`. `--probe-read` on a VF/other prefix records `probe_skipped`.
+The exact verdict codes, the GraphQL/`getItems` fallback mechanics, and the
+per-layer details live in [AGENTS.md](AGENTS.md#what-a-run-collects).
+
+Tune the depth with `--fast` (cheaper), `--no-model` / `--no-fields` /
+`--no-files` / `--no-oracle` (skip a layer), `--doc-titles N`, and
+`--max-objects` (cap how many objects are probed).
 
 ## Data handling - no bulk dump
 
-| Query | What comes back | Stored |
-| --- | --- | --- |
-| object counts | `first:1 { totalCount edges { node { Id } } }`, or classic `getItems` (`getCount:true, pageSize:1`) where GraphQL is off | count plus whether rows are actually readable (`edges`, or the returned page) |
-| `EntityDefinition` | API names | names |
-| field describe | field metadata | names |
-| file layer | `ContentVersion(first:5)` metadata | id/name/size |
-| record samples | `{object}(first:5)` safe scalar fields, or classic `getItems` records where GraphQL is off (tagged `via getItems`) | ≤5 per object, or all rows under `--dump-all` |
-| file body | `VersionData` or servlet fallback for the **smallest 5**, each ≤1 MB | ≤5 bodies |
-| `Attachment`/`Document` | metadata + servlet body fallback, ≤5 each | ≤5 bodies each |
-| model layer | `Network`, `ProcessDefinition`, `RecordType` developer names, `BusinessHours`, `AppMenuItem`, `Profile`, guest `User` | names, ids, totals |
-| doc titles | `ContentDocument(first:N)` | up to N id/title pairs |
-| history | ≤3 objects × 3 rows, `OldvalString`/`NewvalString` | ≤9 rows |
-| access paths | guest user id, list-view names/ids, Data API version/sobject names | ids, names |
-| SOAP API | one `getServerTimestamp` (guest) or `getUserInfo` (with `--sid`) to `/services/Soap/u/vXX` | `reachable`/`session_valid` verdict, endpoint, never the SID |
-| Data API | version list, sobjects index | version, count, first 10 names |
+By default the tool samples, it does not exfiltrate. The caps:
 
-Record samples carry the object's full scalar field set (String, TextArea,
-Picklist, DateTime, Date, Boolean, Currency, Double, Int, Percent, Email, Phone,
-Url) - references, compounds and base64 fields are excluded, and any field the
-API rejects is dropped and the query retried. Defaults: **5 records per accessible object**,
-**the first 10 readable objects** (file objects excluded - the file layer handles those),
-and **5 file bodies per site** (each ≤1 MB), plus 9 history rows maximum.
-`--samples N` changes the per-object row count. `--dump-all` is the deliberate
-opt-in exception to the no-bulk-dump default: it samples **every** readable
-object with no 10-object cap, includes the file objects, and pages through
-**all readable rows** per object (page size 200, cursor pagination on GraphQL,
-`currentPage` paging on getItems) - pass an explicit `--samples N` to keep a
-row cap. Even then only safe
-scalar fields are read (`VersionData`/body blobs stay out); it is off by default
-and the run records which objects were sampled via `samples_fallback`/`via`.
+- **5 records** per object, from the **first 10 readable objects** (file
+  objects excluded), safe scalar fields only;
+- **5 file bodies** per site, smallest first, **≤1 MB** each;
+- **9 history rows** maximum.
 
-For zero record data:
+`--samples N` changes the per-object row count, and `--counts-only` keeps
+record and body data out entirely (metadata still read). `--dump-all` is the
+deliberate opt-in that lifts the caps - every readable object, all rows - and
+is off by default.
 
-```bash
---counts-only     # no history rows, no VersionData body - counts/metadata only
-```
-
-`--counts-only` still reads `ContentVersion` metadata (names and sizes) but never
-requests the body.
+The full per-query breakdown (exactly what is requested and what is stored for
+each layer) is in [AGENTS.md](AGENTS.md#data-handling---full-breakdown).
 
 ## Aura component definitions - automatic on tested sites
 
-The route table comes from `siteforce:routerInitializer`; `pageLoader` then
-returns each page's component definitions. The tool prioritizes `/` and other
-non-dynamic public routes, parses the response, and only falls back to `_def`
-ids if that yields no methods.
+On most sites the tool walks the route table and `pageLoader` to pull each
+page's component definitions automatically - no setup needed.
 
-Some sites still refuse `auraCmpDef` for the generated `_def` id. For those, a
-browser capture remains the guaranteed fallback.
-
-Capture once (browser → DevTools → Network → save HAR on the page load), then:
+A few sites still refuse the generated definition ids. For those, a browser
+capture is the guaranteed fallback: capture once (browser → DevTools →
+Network → save HAR on the page load), then replay or persist it:
 
 ```bash
 # one-off: replay the HAR
