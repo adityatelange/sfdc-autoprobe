@@ -26,30 +26,36 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from rich import box
+from rich.color import Color
 from rich.columns import Columns
 from rich.console import Console
 from rich.markup import escape
 from rich.progress import (BarColumn, Progress, SpinnerColumn, TextColumn,
                            TimeElapsedColumn)
 from rich.rule import Rule
+from rich.style import Style
 from rich.table import Table
 from rich.theme import Theme
 from rich.tree import Tree
 from rich_argparse import RawDescriptionRichHelpFormatter
 
+from . import __version__
 from .apex import class_oracle, enumerate_all, probe_reads
 from .aura import defs_from_file, harvest_defs, load_lines, parse_bundles
-from .state import DEFAULT_STATE, load as state_load, lookup, record, save as state_save
+from .classify import classify
 from .client import (BudgetExceeded, Fetcher, HostNotAllowed, PrefixInfo, Run,
                      scope_matches)
 from .discovery import bootstrap_routes, from_page, from_sitemaps
-from .outputs import (build_graph, compare, completeness, findings,
-                    load_baseline, write_diff, write_html_report,
-                    write_outputs)
 from .history import history_samples
 from .objects import (access_paths, counts, doc_titles, fields, files,
                       model_layer, sample_records, set_debug_mode, site_map)
-from .classify import classify
+from .outputs import (build_graph, compare, completeness, findings,
+                      load_baseline, write_diff, write_html_report,
+                      write_outputs)
+from .state import DEFAULT_STATE
+from .state import load as state_load
+from .state import lookup, record
+from .state import save as state_save
 
 # One centralized theme: semantic style names defined once, so the colours are
 # not scattered as inline literals across the renderers (and NO_COLOR / a
@@ -68,6 +74,116 @@ THEME = Theme({
 
 console = Console(highlight=False, theme=THEME)
 err_console = Console(highlight=False, stderr=True, theme=THEME)
+
+# Startup banner. The logo (docs/sfdc-autoprobe-logo.svg) is a Salesforce
+# cloud with a magnifying glass over its right edge and the handle trailing to
+# the lower-right. On a truecolor terminal we rasterize those exact SVG shapes
+# into half-block pixels; otherwise we fall back to a plain two-colour wordmark.
+_LOGO_BLUE = (11, 150, 255)   # #0B96FF  cloud + lens
+_LOGO_NAVY = (18, 52, 90)     # #12345A  magnifier handle
+
+# The byline printed to the right of the art, top-aligned.
+_BANNER_TEXT = [
+    "[heading]sfdc-autoprobe[/]",
+    "[muted]unauthenticated Salesforce Experience Cloud surface mapper[/]",
+    "",
+    "[muted]by [/][accent]@adityatelange[/]",
+    "[accent]https://github.com/adityatelange/sfdc-autoprobe[/]",
+    "[muted]v{version} · read-only by default[/]",
+]
+
+
+def _logo_pixels(cols: int = 34):
+    """Rasterize the SVG logo to (top_rgb, bottom_rgb) cells, one per character.
+
+    Returns a list of rows; each row is a list of ``(top, bottom)`` tuples where
+    each side is an ``(r, g, b)`` tuple or ``None`` (transparent). Rendered with
+    the upper-half block so two pixel rows share one text line.
+    """
+    import math
+
+    def seg_dist(px, py, ax, ay, bx, by):
+        dx, dy = bx - ax, by - ay
+        l2 = dx * dx + dy * dy
+        t = 0.0 if l2 == 0 else max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / l2))
+        return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+    def color_at(x, y):
+        def inc(cx, cy, r):
+            return (x - cx) ** 2 + (y - cy) ** 2 <= r * r
+        cloud = (inc(150, 304, 56) or (150 <= x <= 300 and 304 <= y <= 360)
+                 or inc(214, 278, 82) or inc(300, 256, 104))
+        if cloud and not inc(300, 256, 58):      # lens hole punched in the cloud
+            return _LOGO_BLUE
+        if seg_dist(x, y, 366.5, 322.5, 421.6, 377.6) <= 20:   # handle
+            return _LOGO_NAVY
+        return None
+
+    x0, x1, y0, y1 = 84, 452, 150, 420
+    cell = (x1 - x0) / cols
+    rows = int((y1 - y0) / cell)
+    rows += rows % 2                             # even rows pair into half-blocks
+
+    def sample(cx, cy):
+        acc = [0, 0, 0]
+        hit = 0
+        for ox in (0.25, 0.75):
+            for oy in (0.25, 0.75):
+                c = color_at(x0 + (cx + ox) * cell, y0 + (cy + oy) * cell)
+                if c:
+                    acc[0] += c[0]; acc[1] += c[1]; acc[2] += c[2]; hit += 1
+        return (acc[0] // hit, acc[1] // hit, acc[2] // hit) if hit else None
+
+    out = []
+    for ry in range(0, rows, 2):
+        out.append([(sample(cx, ry), sample(cx, ry + 1)) for cx in range(cols)])
+    return out
+
+
+def _banner(con: "Console | None" = None) -> None:
+    """Print the logo banner (skipped under --quiet; also used atop --help)."""
+    from rich.text import Text
+
+    con = con or console
+    text = [t.format(version=__version__) for t in _BANNER_TEXT]
+    truecolor = con.color_system == "truecolor" and not con.no_color
+
+    # Guard legacy / non-UTF-8 consoles (old Windows conhost, misconfigured
+    # locales): if stdout cannot encode the decorative middle-dot, fall the
+    # whole banner back to an ASCII-only separator.
+    enc = getattr(con.file, "encoding", None) or "utf-8"
+    try:
+        "·".encode(enc)
+    except (UnicodeEncodeError, LookupError):
+        text = [t.replace(" · ", " - ") for t in text]
+
+    con.print()
+    if truecolor:
+        grid = _logo_pixels()
+        # vertically centre the byline against the taller logo
+        pad = max(0, (len(grid) - len(text)) // 2)
+        captions = [""] * pad + text
+        for i, row in enumerate(grid):
+            line = Text("  ")
+            for top, bot in row:
+                if top and bot:
+                    line.append("▀", Style(color=Color.from_rgb(*top),
+                                           bgcolor=Color.from_rgb(*bot)))
+                elif top:
+                    line.append("▀", Style(color=Color.from_rgb(*top)))
+                elif bot:
+                    line.append("▄", Style(color=Color.from_rgb(*bot)))
+                else:
+                    line.append(" ")
+            cap = captions[i] if i < len(captions) else ""
+            if cap:
+                line.append("   ")
+                line.append(Text.from_markup(cap))
+            con.print(line)
+    else:
+        for line in text:
+            con.print(f"  {line}" if line else "")
+    con.print()
 
 TECH_COLOR = {"aura": "magenta", "lwr": "cyan", "vf": "blue",
               "denied": "yellow", "dead": "red", "non_sf": "dim"}
@@ -385,6 +501,15 @@ def load_allow(path: str) -> set[str]:
     return names
 
 
+class _BannerParser(argparse.ArgumentParser):
+    """ArgumentParser that prints the logo banner above --help output."""
+
+    def print_help(self, file=None):
+        if file in (None, sys.stdout):
+            _banner()
+        super().print_help(file)
+
+
 def _run() -> int:
     # Theme the rich help so it matches the rest of the TUI: coloured group
     # titles, option flags, and metavars instead of a flat monochrome wall.
@@ -399,7 +524,7 @@ def _run() -> int:
     })
     fmt.group_name_formatter = str  # keep group titles lowercase as written
 
-    ap = argparse.ArgumentParser(
+    ap = _BannerParser(
         prog="sfdc-autoprobe",
         description="Standalone, unauthenticated Salesforce Experience Cloud "
                     "surface mapper. Read-only by default.",
@@ -570,6 +695,7 @@ def _run() -> int:
         f"# sfdc-autoprobe run · {started_at}\n"
         f"{command_str}\n", encoding="utf-8")
     if not args.quiet:
+        _banner()
         # One compact line, no box: name · target · mode/limits. The output
         # directory prints once at the end, not here.
         console.print(
