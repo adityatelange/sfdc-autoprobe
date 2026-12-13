@@ -7,294 +7,194 @@
 [![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
 
+**An unauthenticated surface mapper for Salesforce Experience Cloud sites.**
+
 </div>
 
-**A standalone, unauthenticated surface mapper for Salesforce Experience
-Cloud sites.**
+Point it at a Salesforce community/site. It finds every page prefix it can
+reach, works out what the **guest** (not-logged-in) user is allowed to see,
+and writes up what it found, with a saved request behind every claim.
 
-Point it at a community/site host and it classifies every reachable prefix
-(Aura / LWR / Visualforce / denied / dead), builds the guest-accessible
-object map, counts and samples what the guest user can actually read,
-pulls field descriptors, inventories files, walks Apex/Aura method
-surfaces, and raises findings - all read-only by default, with evidence
-for every claim it makes.
+It is **read-only by default**. It never logs in for you, and it never runs
+a method that could change data.
 
-No login flow is ever performed. An optional `--sid` / `--token` lets you
-*reuse* an existing authenticated session for read-only requests; the tool
-never authenticates on your behalf and the only write path
-(`--set-debug-mode`) is explicit, scoped, and off by default.
+> **Use it only where you're allowed to.** Authorized engagements, bug
+> bounty programs that permit this kind of scanning, CTFs, and your own
+> Salesforce orgs. See [Responsible use](#responsible-use).
 
-> **Use responsibly.** This tool is for authorized security testing -
-> engagements you have permission to run, bug bounty programs that permit
-> this kind of enumeration, CTFs, and your own infrastructure. See
-> [Safety model](#safety-model) and [Legal / responsible use](#legal--responsible-use).
+## Contents
 
-## Table of contents
-
-- [Why](#why)
+- [What it finds](#what-it-finds)
 - [Install](#install)
 - [Quick start](#quick-start)
-- [What it does](#what-it-does)
-- [Data handling - no bulk dump](#data-handling--no-bulk-dump)
-- [Aura component definitions](#aura-component-definitions--automatic-on-tested-sites)
-- [Options](#options)
-- [Output (per run)](#output-per-run)
-- [Safety model](#safety-model)
-- [Legal / responsible use](#legal--responsible-use)
+- [Common options](#common-options)
+- [What a run writes out](#what-a-run-writes-out)
+- [Staying safe](#staying-safe)
+- [Responsible use](#responsible-use)
 - [Tests](#tests)
-- [Contributing](#contributing)
+- [References](#references)
 - [License](#license)
 
-## Why
+## What it finds
 
-Experience Cloud sites routinely expose more to the **guest** user than
-their owners realize - the data API behind a "login required" page often
-still answers unauthenticated, and object permissions drift from what the
-UI implies. `sfdc-autoprobe` automates the enumeration a careful tester
-would do by hand, logs every request as evidence, and hands you findings to
-triage instead of Aura actions to replay in Burp.
+Experience Cloud sites often expose more to the guest user than their owners
+expect: the data API behind a "login required" page frequently still answers
+without a login, and object permissions drift from what the UI suggests.
+sfdc-autoprobe automates the check a careful tester would do by hand.
+
+For each prefix it reaches, a run gives you:
+
+- **what the prefix is**: Aura, LWR, Visualforce, denied, dead, or not
+  Salesforce;
+- **which objects the guest can see**: a list pulled from the site itself,
+  with one plain verdict per object (readable, empty, blocked, not present,
+  and so on, but never a blank);
+- **a sample of readable records and their fields**, capped so it samples
+  rather than dumps;
+- **a file inventory**: documents and attachments, with a few small bodies
+  downloaded and identified;
+- **the Apex/Aura methods the site exposes**, each tagged read / write /
+  unknown (it only ever checks that a class *exists*; it never runs a
+  method);
+- **access paths**: guest identity, list views, self-registration, Apex
+  REST, and which APIs answer;
+- **findings**, each one backed by a request recorded in `evidence.jsonl`.
+
+The exact verdict codes and per-layer mechanics live in
+[AGENTS.md](AGENTS.md#what-a-run-collects).
 
 ## Install
 
-Requires Python 3.10+. Dependencies are `rich` and `rich-argparse` only -
-stdlib for everything else (HTTP, TLS, proxying).
+Needs Python 3.10+. The only dependencies are `rich` and `rich-argparse`;
+everything else (HTTP, TLS, proxying) is Python standard library.
 
 ```bash
-# install the console script directly from the repo
+# install the command straight from the repo
 uv tool install git+https://github.com/adityatelange/sfdc-autoprobe
-sfdc-autoprobe --seed https://site.com --discover --probe-denied
 
-# or, from a local clone
+# or run it from a local clone
 git clone https://github.com/adityatelange/sfdc-autoprobe
 cd sfdc-autoprobe
-uv run sfdc-autoprobe --seed https://site.com --discover --probe-denied
+uv run sfdc-autoprobe --help
 ```
 
 ## Quick start
 
-Point it at a host, let it discover the rest, and probe login-gated
-prefixes whose backend may still answer:
+Point it at a host, let it find the other prefixes, and probe login-gated
+ones whose backend might still answer:
 
 ```bash
 sfdc-autoprobe --seed https://site.com --discover --probe-denied
 ```
 
-That's the whole baseline. `--probe-denied` catches the most common
-Experience Cloud misconfiguration - a gated login **page** in front of a
-data API that still executes unauthenticated - and raises a High-severity
-`LOGIN_GATED_AURA` finding when it does. Everything stays read-only.
+That's the baseline. `--probe-denied` catches the most common Experience
+Cloud mistake, a login page sitting in front of a data API that still runs
+unauthenticated, and raises a High-severity `LOGIN_GATED_AURA` finding when
+it happens. Everything stays read-only.
 
-There is **no request budget by default**; the run goes until it finishes or
-you stop it (Ctrl-C keeps partial results). Add `--budget N` for a hard cap,
-and `--scope` if discovery may reach hosts beyond the seed.
+By default there is **no request cap**: the run goes until it finishes or you
+stop it (Ctrl-C keeps whatever it collected so far). The scope is locked to
+the seed host unless you widen it with `--scope`.
 
-Common additions:
+Run `sfdc-autoprobe --help` for the full, grouped option list.
 
-| Add | When |
+## Common options
+
+| Flag | What it does |
 | --- | --- |
-| `--scope "h1,h2"` | discovery may reach other in-scope hosts |
-| `--budget 900` | you want a hard request cap |
-| `--rate 5` | throttle to 5 req/s |
-| `--proxy http://127.0.0.1:8080` | route through Burp |
-| `--sid "$SID" --token "$AURA_TOKEN"` | reuse an existing session (read-only) |
-| `--insecure` | the TLS chain doesn't validate |
-| `--fast` | cheaper pass (no oracle, fewer describes/objects, metadata-only files) |
-| `--out run-service` | name the output directory |
+| `--seed URL` | the host (or host/prefix) to start from (**required**) |
+| `--discover` | find more prefixes via robots, sitemaps, and page routes |
+| `--probe-denied` | on a login-gated prefix, try one request; promote it if it answers |
+| `--scope "h1,h2"` | allow discovery to reach other hosts (default: seed host only) |
+| `--budget N` | stop after N requests (default `0` = no cap) |
+| `--rate R` | throttle to R requests/second (default 5) |
+| `--workers N` | scan N prefixes in parallel (default 1) |
+| `--proxy URL` | route through a proxy, e.g. Burp at `http://127.0.0.1:8080` |
+| `--insecure` | skip TLS certificate checks |
+| `--fast` | quicker pass: no class oracle, fewer describes/objects, file metadata only |
+| `--sid SID` `--token TOKEN` | reuse an existing session for read-only requests (never logs in) |
+| `--samples N` | rows saved per readable object (default 5) |
+| `--dump-all` | **bulk** sample every readable object and all its rows (off by default) |
+| `--compare old/matrix.csv` | diff this run against a previous one |
+| `--out NAME` | name the output directory |
 
-See [Options](#options) for the full list.
+This is the short list. There are more flags for skipping layers, Aura
+component capture, and opt-in probing; see `sfdc-autoprobe --help` for all of
+them, and [AGENTS.md](AGENTS.md) for what each layer does.
 
-## What it does
+## What a run writes out
 
-![sfdc-autoprobe run pipeline](docs/pipeline.svg)
+Every run creates its own directory, `run-<host>_<epoch>/`. The key files:
 
-With `--discover`, it first maps the target's surface - walking `robots.txt`
-→ sitemap index → `sitemap-view-N.xml` → page hints → bootstrap routes to
-find every prefix to probe. Then, for each one, a run gives you:
+| File | What's in it |
+| --- | --- |
+| `report.html` | the human report: findings plus all collected evidence |
+| `run.json` | the canonical record; every other file is derived from it |
+| `matrix.csv` | one row per object: verdict, count, readable rows |
+| `methods.csv` | discovered methods and their read/write/unknown tag |
+| `findings.json` | the findings on their own |
+| `map.md` | a quick human-readable tree of the run |
+| `evidence.jsonl` | every request made, with status, size, and a hash |
+| `command.txt` | the exact command (secrets redacted), written first |
+| `summary.json` | top-level counts, gaps, and any `--compare` diff |
+| `raw/` | saved pages, bundles, and sampled file bodies |
 
-- **a classification** - Aura / LWR / Visualforce / denied / dead / non-SF;
-- **the guest-accessible object map** - every object type the site advertises,
-  derived from the target itself (not a wordlist, though `--types FILE` adds
-  one);
-- **a count matrix** - one typed verdict per object (readable count, empty,
-  countable-but-not-readable, out-of-schema, needs-context, and so on), so no
-  cell is ever silently blank;
-- **field descriptors** for objects with rows or PII-suggestive names;
-- **a file inventory** - `ContentDocument`/`ContentVersion`, `Attachment`,
-  `Document`, with up to 5 bodies pulled (≤1 MB each, magic-byte classified);
-- **the method surface** - Apex/Aura descriptors, with a class-existence oracle
-  that **never executes a method**;
-- **access paths** - guest identity, list views, self-registration, Apex REST,
-  classic read-only controllers, Data API and SOAP reachability;
-- **findings** - every one backed by a recorded request in `evidence.jsonl`.
+`report.html`, `run.json`, and `raw/` can contain real data from the target,
+so treat them as sensitive. In the report, record samples are **masked and
+collapsed**: field names show, values hide behind a toggle.
 
-The exact verdict codes, the GraphQL/`getItems` fallback mechanics, and the
-per-layer details live in [AGENTS.md](AGENTS.md#what-a-run-collects).
+Exit codes: `0` done, `2` refused (e.g. scope mismatch), `3` finished with a
+completeness gap, `1` error, `130` interrupted with Ctrl-C.
 
-Tune the depth with `--fast` (cheaper), `--no-model` / `--no-fields` /
-`--no-files` / `--no-oracle` (skip a layer), `--doc-titles N`, and
-`--max-objects` (cap how many objects are probed).
+## Staying safe
 
-## Data handling - no bulk dump
+- **Read-only by default.** No writes, no deletes, no OTP triggers.
+- **It never logs in.** `--sid` / `--token` only *reuse* a session you
+  already have, and are never written to evidence.
+- **It never runs a method.** Class existence is tested with a made-up method
+  name, so nothing executes.
+- **Sampling is bounded** (5 records per object, the first 10 objects, 5
+  small file bodies) unless you deliberately pass `--dump-all`.
 
-By default the tool samples, it does not exfiltrate. The caps:
-
-- **5 records** per object, from the **first 10 readable objects** (file
-  objects excluded), safe scalar fields only;
-- **5 file bodies** per site, smallest first, **≤1 MB** each;
-- **9 history rows** maximum.
-
-`--samples N` changes the per-object row count, and `--counts-only` keeps
-record and body data out entirely (metadata still read). `--dump-all` is the
-deliberate opt-in that lifts the caps - every readable object, all rows - and
-is off by default.
-
-The full per-query breakdown (exactly what is requested and what is stored for
-each layer) is in [AGENTS.md](AGENTS.md#data-handling---full-breakdown).
-
-## Aura component definitions - automatic on tested sites
-
-On most sites the tool walks the route table and `pageLoader` to pull each
-page's component definitions automatically - no setup needed.
-
-A few sites still refuse the generated definition ids. For those, a browser
-capture is the guaranteed fallback: capture once (browser → DevTools →
-Network → save HAR on the page load), then replay or persist it:
+The one and only write is explicit and must be scoped:
 
 ```bash
-# one-off: replay the HAR
-sfdc-autoprobe --seed https://host/prefix --insecure \
-  --defs-from capture.har
-
-# or persist it for that site - later runs need no flags
-sfdc-autoprobe --seed https://host/prefix --insecure \
-  --learn "host:/prefix:capture.har" --state ~/.local/state/sfdc-autoprobe/defs.json
+sfdc-autoprobe --seed https://host/prefix --scope "host.example.com" \
+  --set-debug-mode on     # use "off" to restore it
 ```
 
-A saved `auraCmpDef` bundle works the same way with `--bundles capture.js`.
+`--set-debug-mode` toggles a single guest debug-mode field. Without `--scope`
+the tool refuses and exits before sending anything. The full safety model is
+in [AGENTS.md](AGENTS.md).
 
-## Options
+## Responsible use
 
-| Flag | Meaning |
-| --- | --- |
-| `--seed URL` | start host/prefix (root is fine) |
-| `--scope "h1,h2"` | host entries the target may reach; free-text, comma-separated. `example.com` includes its subdomains, `*.example.com` also works, `=host.example.com` is exact-only. Default: seed host alone. |
-| `--discover` / `--depth N` | sitemap recursion |
-| `--max-prefixes`, `--max-objects` | hard caps |
-| `--budget N` | hard request cap; `0` (default) = no cap, run until you stop it; a truncated run exits `3` with a completeness gap only when you set a cap |
-| `--rate`, `--timeout` | req/s, socket timeout |
-| `--user-agent UA` | HTTP User-Agent (default `sfdc-autoprobe/1.0`) |
-| `--sid SID` | SID cookie for an authenticated read-only run |
-| `--token TOKEN` | Aura token for an authenticated Aura run |
-| `--fast` | no oracle, 3 describes, 20 objects, no file-body downloads (metadata only) |
-| `--doc-titles N` | enumerate up to N `ContentDocument` titles (metadata) |
-| `--no-model` | skip the model layer reads |
-| `--no-fields`, `--no-files`, `--no-oracle` | skip layers |
-| `--force-files` | query `ContentVersion`/`VersionData` even at count 0 |
-| `--samples N` | rows saved per accessible object (default 5; file bodies default 5 too) |
-| `--dump-all` | sample records from **every** readable object (no 10-object cap), file objects included, **all rows** unless `--samples` caps them - a deliberate bulk dump, off by default |
-| `--counts-only` | no record data: no history rows, no file body |
-| `--defs FILE` | auraCmpDef ids (one per line) |
-| `--defs-from FILE` | harvest `_def` ids from a HAR / HTML / JS |
-| `--bundles FILE\|DIR` | parse saved auraCmpDef bundles offline |
-| `--components FILE` | component names for `getComponent` |
-| `--types FILE` | extra object API names, one per line (`#` comments) |
-| `--state FILE` / `--learn HOST:/PREFIX:PATH` / `--no-state` | per-site capture registry |
-| `--probe-denied` | one `getConfigData` on a login-gated prefix; a live reply promotes it to a full pass |
-| `--probe-read --allow-list F` | invoke only allow-listed read methods with `{}` (Aura/LWR) |
-| `--set-debug-mode on/off` | **WRITE** one User field; requires `--scope`, off by default |
-| `--compare old/matrix.csv` | remediation diff |
-| `--graph` | also write `graph.json`/`graph.dot` (off by default) |
-| `--dry-run` | gate without sending |
-| `--quiet` | suppress progress; final summary only |
-| `--verbose` | list findings and per-prefix errors |
-
-## Output (per run)
-
-`run.json` is the **canonical record** (carries `schema_version`, the redacted
-`command`, `started_at`, and every prefix/object/method/access/file/finding).
-Every other default file is a projection of it; `Run.from_dict` reconstructs the
-model so a run can be re-derived from `run.json` alone.
-
-```
-run.json          canonical record (schema_version, command, maps, counts,
-                  access, files, methods, findings, oracle)
-report.html       human report - findings + the full collected evidence:
-                  object matrix, record samples (masked), fields, file
-                  inventory, model layer, access paths, home URLs, methods
-summary.json      counts, command, gaps, diff
-matrix.csv        site,org,object,verdict,total_count,edges,note
-methods.csv       site,tech,class,method,classification,source
-findings.json     rule-based findings
-map.md            human-readable tree
-command.txt       the redacted invocation (written first, crash-safe)
-evidence.jsonl    every request: n,at,method,url,status,bytes,sha1
-raw/              saved pages, LWR bundles, sampled bodies, samples-<obj>.json
-diff.csv          with --compare (state tally is in summary.json["diff"])
-graph.json/.dot   nodes + edges - only with --graph
-```
-
-`report.html` carries the **evidence behind each verdict**, not just the
-verdicts: record samples are rendered **masked and collapsed** (field names and
-counts visible; values behind a toggle), so the report - like `run.json` and
-`raw/` - is sensitive and should be handled accordingly. `graph.json`/`graph.dot`
-are **opt-in** (`--graph`); nothing reads them by default. `diff-summary.json` is
-no longer written - its state tally lives in `summary.json["diff"]`.
-
-Every run writes to `<--out>_<epoch>` (default `run-<host>_<epoch>`), e.g.
-`--out run-hello` → `run-hello_1793972308/`. Each directory is self-contained.
-
-Exit codes: `0` complete, `2` refused (scope mismatch,
-`--probe-read` without allow-list), `3` completeness gap, `1` error.
-
-## Safety model
-
-- Read-only by default. The sole opt-in write is `--set-debug-mode on/off`
-  (one `User.UserPreferencesUserDebugModePref` field, requires `--scope`);
-  no other writes, deletes, or OTP triggers.
-- Method names classified `read` / `write` / `unknown`; the deny list always wins.
-  Only `read` **and** allow-listed names are ever invoked, with `{}`.
-- Class existence is tested with a non-existent method name - an oracle, not an
-  execution.
-- Up to 5 file bodies per site, ≤1 MB each, smallest first, magic-byte
-  classification.
-- Debug mode is read by default (`DEBUG_MODE_ENABLED` if already on). The
-  opt-in `--set-debug-mode on/off` flag calls `RecordUiController.updateRecord`
-  for that single field and requires `--scope`; it is never automatic.
-- `--sid` / `--token` are transport credentials only; they are never written
-  to evidence. The tool does not perform a login flow.
-- Every finding comes from recorded data.
-
-The only write is explicit and scoped:
-
-```bash
-sfdc-autoprobe --seed https://host/prefix \
-  --scope "127.0.0.1" --set-debug-mode on
-```
-
-Use `--set-debug-mode off` to restore it. Without `--scope` the tool refuses
-with exit `2` before sending anything.
-
-## Legal / responsible use
-
-Run this only against systems you own, or are explicitly authorized to
-test (a signed engagement, a bug bounty program's in-scope assets, your
-own Salesforce org/sandbox, or a CTF target). Unauthenticated enumeration
-of a live site still generates real traffic against someone else's
-infrastructure - respect `--rate`, `--budget`, and the scope you're given.
-The maintainers accept no liability for misuse; see [LICENSE](LICENSE).
+Run this only against systems you own or are explicitly authorized to test:
+a signed engagement, a bug bounty program's in-scope assets, your own
+Salesforce org or sandbox, or a CTF target. Even read-only scanning sends
+real traffic to someone else's infrastructure, so respect `--rate`,
+`--budget`, and the scope you were given. The maintainers accept no liability
+for misuse; see [LICENSE](LICENSE).
 
 ## Tests
 
-Both suites pass offline against the local mock - no external traffic:
+Both suites run offline against a local mock, with no external traffic:
 
 ```bash
 uv run python tests/test_smoke.py      # 66 end-to-end checks
-uv run python tests/test_units.py      # 238 unit checks, no network
+uv run python tests/test_units.py      # 238 unit checks
 ```
 
 Run them before and after any change. See [AGENTS.md](AGENTS.md) for the
-full module layout, invariants, and development status.
+module layout, invariants, and development status.
+
+## References
+
+Background on Salesforce / Experience Cloud enumeration and testing:
+
+- [Salesforce enumeration index](https://www.enumerated.ie/index/salesforce) (enumerated.ie)
+- [Salesforce penetration testing fundamentals](https://projectblack.io/blog/salesforce-penetration-testing-fundamentals/) (projectblack.io)
 
 ## License
 
-GPL-3.0-only - see [LICENSE](LICENSE).
+GPL-3.0-only. See [LICENSE](LICENSE).
